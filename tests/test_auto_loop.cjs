@@ -421,7 +421,7 @@ test("submit rejects programmatic prompt changes made after prepare captured the
     finishPrepare();
     await preparing;
     run.forgeLaunching = true;
-    assert.throws(() => h.window.submit("task(changed)", "programmatic edit", "negative"), /Prompt.*变化/);
+    assert.throws(() => h.window.submit("task(changed)", "programmatic edit", "negative"), /正面 Prompt 已更改/);
 });
 
 test("native launch waits for serialized submission despite earlier UI activity", async () => {
@@ -677,7 +677,7 @@ test("native status reports injection without waiting for image completion count
     await h.test.handleNativeGenerate("txt2img", h.nodes.get("txt2img_generate"));
     const status = h.nodes.get("llm_prompt_studio_txt2img_inline_loop_status").innerHTML;
     assert.match(status, /缓存 Prompt 已注入/);
-    assert.match(status, /插件游标已推进/);
+    assert.match(status, /缓存游标已推进/);
     assert.equal(form.cache_cursor.value, "90");
     assert.equal(calls.length, 1);
     assert.doesNotMatch(status, /已完成 4|完成 4 张|4\s*\/\s*4/);
@@ -856,7 +856,7 @@ test("native completion or browser failure discards queued clicks without rollin
         assert.equal(form.cache_cursor.value, "99");
         assert.equal(JSON.parse(h.storage.get("llm_prompt_studio_cache_cursors_v1"))["txt2img:cache"], 99);
         assert.equal(calls.length, 1, "no completion acknowledgement or extra prepare");
-        if (fail) assert.match(h.nodes.get("llm_prompt_studio_txt2img_inline_loop_status").innerHTML, /browser timeout.*插件游标已推进/);
+        if (fail) assert.match(h.nodes.get("llm_prompt_studio_txt2img_inline_loop_status").innerHTML, /browser timeout.*缓存游标已推进/);
     }
 });
 
@@ -1762,7 +1762,7 @@ test("native submit waiting remains cancellable and has a finite deadline", asyn
         if (cancel) h.window.llmPromptStudioAutoLoop.cancelInline("txt2img");
         await h.advanceTime(250);
         await pending;
-        assert.match(failure?.message || "still waiting", cancel ? /已取消/ : /提交等待超时.*120/);
+        assert.match(failure?.message || "still waiting", cancel ? /已取消/ : /提交超时.*120/);
         assert.equal(afterClicks, 0);
         assert.equal(run.forgeLaunching, false);
         assert.equal(form.cache_cursor.value, "41");
@@ -1792,5 +1792,5 @@ test("busy native Generate clicks coalesce before reading settings or replacing 
     assert.equal(writes, 1);
     assert.deepEqual(h.queries, ["#llm_prompt_studio_txt2img_inline_loop_status"]);
     assert.equal(generate.clicks || 0, 0);
-    assert.match(html, /已记住下一次原生 Generate/);
+    assert.match(html, /下次 Generate 已排队/);
 });

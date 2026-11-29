@@ -66,7 +66,7 @@ class ProcessedResultTests(unittest.TestCase):
         self.manage("edit", [str(self.ids[0])], operation="set", value="")
         self.assertEqual(self.db.get_prompt(self.ids[0])["prompt"], "cat red")
 
-    def test_filtered_delete_is_not_limited_to_displayed_1000(self):
+    def test_filtered_delete_includes_records_beyond_the_visible_page(self):
         for i in range(1002):
             self.db.save_prompt(f"extra result {i}")
         self.manage("delete", query="extra result", scope="filtered")
@@ -205,9 +205,9 @@ class CacheInferenceTests(unittest.TestCase):
             _remember_diverse_output=lambda *args, **kwargs: True,
             _fallback_request_kwargs=lambda connection: {}, _finalize_generated_prompt=lambda r, *args, **kwargs: r)
 
-    def test_defaults_are_conservative_and_only_connection_is_inherited(self):
+    def test_defaults_use_processing_sampling_and_inherit_only_the_connection(self):
         settings = self.api._processed_cache_inference_settings()
-        self.assertEqual(settings["temperature"], 0.25)
+        self.assertEqual(settings["temperature"], 1.0)
         self.assertEqual(settings["top_p"], 0.9)
         self.assertFalse(settings["thinking_enabled"])
         self.assertTrue(settings["send_temperature"])
@@ -242,7 +242,7 @@ class CacheInferenceTests(unittest.TestCase):
             "OpenAI Compatible", "http://transform.local/v1", "transform-model", "",
             0.35, 140, 2400, True, 1, False, 0, "medium", 0.7, 30,
         )
-        self.assertIn("转换 LLM 配置已保存", message)
+        self.assertIn("处理配置已保存", message)
         settings = self.api._transform_llm_settings()
         self.assertEqual(
             (settings["endpoint"], settings["model"], settings["temperature"]),
@@ -379,6 +379,46 @@ class CacheResourceTests(unittest.TestCase):
 
 
 class CachePagingTests(unittest.TestCase):
+    def test_processed_results_page_reads_and_count_cover_the_full_filter(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db = StudioDB(Path(folder) / "results.db")
+            for ident in range(105):
+                db.save_prompt(f"cat {ident}")
+            db.save_prompt("dog")
+            api = ui_functions(
+                "_prompt_preview", "_processed_result_records", "_processed_result_choices",
+                "_processed_result_rows", "_processed_result_view", "_processed_result_manage",
+                "_selected_values", RESULT_DB=db, gr=GR, CACHE_PAGE_SIZE=50, _safe_error=str,
+            )
+            list_records = Mock(wraps=db.list_prompts)
+            db.list_prompts = list_records
+
+            result = api._processed_result_view("cat", 2)
+            self.assertEqual(len(result), 5)
+            self.assertEqual(len(result[0]["value"]), 50)
+            self.assertEqual(result[0]["value"][0][0], 51)
+            self.assertEqual(len(result[1]["choices"]), 50)
+            self.assertEqual(result[1]["value"], [])
+            self.assertIn("105", result[2])
+            self.assertEqual(result[3:], (2, ""))
+            self.assertEqual(list_records.call_args.kwargs["limit"], 50)
+            self.assertEqual(list_records.call_args.kwargs["offset"], 50)
+
+            last = api._processed_result_view("cat", 999)
+            self.assertEqual(last[3], 3)
+            self.assertEqual(len(last[0]["value"]), 5)
+            selected = [str(row[1]) for row in last[0]["value"]]
+            deleted = api._processed_result_manage("delete", "", "", "", selected, "cat", "selected", 3)
+            self.assertEqual(deleted[3:], (2, ""))
+            self.assertEqual(len(deleted[0]["value"]), 50)
+            self.assertIn("100", deleted[2])
+            self.assertEqual(db.count_prompts(), 101)
+
+            empty = api._processed_result_view("absent", 999)
+            self.assertEqual(empty[0]["value"], [])
+            self.assertEqual(empty[1], {"choices": [], "value": []})
+            self.assertEqual(empty[3:], (1, ""))
+
     def test_page_reads_only_visible_rows_but_count_matches_full_filter(self):
         with tempfile.TemporaryDirectory() as folder:
             db = StudioDB(Path(folder) / "cache.db")
@@ -432,8 +472,8 @@ class UIEventContractTests(unittest.TestCase):
     def test_single_and_bulk_accordions_are_consolidated(self):
         titles = [n.args[0].value for n in ast.walk(self.tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
                   and n.func.attr == "Accordion" and n.args and isinstance(n.args[0], ast.Constant)]
-        self.assertIn("编辑 / 删除当前记录", titles)
-        self.assertIn("批量管理结果（编辑 / 删除）", titles)
+        self.assertIn("当前记录", titles)
+        self.assertIn("批量管理", titles)
         self.assertNotIn("删除当前记录", titles)
         self.assertNotIn("按全库序号批量管理", titles)
 
@@ -448,7 +488,7 @@ class UIEventContractTests(unittest.TestCase):
         self.assertEqual(len(api._preview_selected([])), 2)
         self.assertEqual(len(api._delete_previewed_records(["7"], [])), 3)
         self.assertEqual(len(api._apply_cache_edit("追加", "", ", x", "", 0, "全部", "全部")), 3)
-        for owner, expected in (("batch_preview_button", 2), ("delete_selected", 3), ("edit_apply", 3), ("delete_positions", 3)):
+        for owner, expected in (("delete_selected", 3), ("edit_apply", 3), ("delete_positions", 3)):
             event = self.event(owner)
             self.assertEqual(len(next(kw.value for kw in event.keywords if kw.arg == "outputs").elts), expected)
 

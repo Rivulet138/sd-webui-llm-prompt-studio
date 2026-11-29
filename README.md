@@ -33,20 +33,28 @@ git -C extensions clone https://github.com/Rivulet138/sd-webui-llm-prompt-studio
 
 1. 打开「设置」，选择服务并填写地址、模型 ID 和 API Key，测试后保存。
 2. 打开「生成」，填写创作要求，选择输出预设并生成到缓存或生图队列。
-3. 在「缓存」查找和管理 Prompt，或在「处理结果库」执行转换、润色和扩写。
+3. 在「缓存」查找和管理 Prompt，在 txt2img 的「缓存处理」面板执行转换、润色和扩写，并到「处理结果库」查看结果。
 4. 在 txt2img 面板选择缓存来源、批次数量和 Prompt 写入方式，再点击 Forge 的 Generate。
 
 支持 OpenAI Responses、OpenAI Chat Completions、OpenRouter、Anthropic Claude、Google Gemini、DeepSeek、Ollama、LM Studio 和 OpenAI 兼容接口。Ollama 与 LM Studio 可连接本地服务。
 
 ## 生成与输出预设
 
-批量生成可设置数量、变化维度、静态词库抽样、跳过已有缓存、失败后继续和任务预览。可在「提示词」页的“批量多样性”中启用词库配方，并配置相似度重试和跨批次记忆。
+批量生成可设置数量、变化维度、静态词库抽样、跳过已有缓存和失败后继续。可在「提示词」页的“批量多样性”中启用词库配方，并配置相似度重试和跨批次记忆。
 
 通用输出预设：Danbooru 标签、Danbooru + 自然语言、自然语言。模型预设：Pony / Illustrious、NoobAI、Flux、Anima、Krea 2。
 
+在「提示词 → 内置提示词」选择并编辑全局规则、模型规则、操作指令或运行时模板，保存后下次调用生效，也可恢复默认。模板中的 `{变量}` 由运行时填入。System Prompt 补充要求按模型预设分别保存，切换预设时同步恢复。
+
 ## 缓存处理
 
-「处理结果库」支持格式转换、润色、扩写、转换后润色和转换后扩写。处理连接与生成连接分别配置，结果独立于原始缓存保存，可继续未完成任务。
+txt2img 的「缓存处理」支持格式转换、润色、扩写、转换后润色和转换后扩写。处理连接与生成连接分别配置，结果独立于原始缓存保存，可继续未完成任务。全部筛选结果可一次处理，数量随筛选范围确定。
+
+原始缓存与处理结果均按每页 50 条展示。处理结果可查看当前记录全文，再追加到 txt2img 或加入生图队列。
+
+## 插件导入
+
+在「缓存 → 插件导入」读取 PNG Prompt Collector 当前页面的批次缓存，或配置 Ranbooru 的 `tag_cache.db` 后导入。PNG Collector 需先读取图片或加载 JSON。导入的正向 Prompt 保存在原始缓存，重复导入按来源身份更新。
 
 ## 词库与图片反推
 
@@ -56,7 +64,7 @@ git -C extensions clone https://github.com/Rivulet138/sd-webui-llm-prompt-studio
 
 ## Forge 生图
 
-- **服务端队列**：生成时选择「生成并入队生图」，使用当前 Forge txt2img 参数，并在队列页查看或取消任务。
+- **服务端队列**：生成时选择「生成并加入生图队列」，使用当前 Forge txt2img 参数，并在队列页查看或取消任务。
 - **txt2img 缓存注入**：选择原始缓存或处理结果库，设置数量和写入方式。支持前置、后置、替换和标记插入。
 
 ## 文档

@@ -3,11 +3,14 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import prompt_studio_core
 from prompt_studio_core import (
-    MODEL_PRESET_GUIDANCE, PRESETS, PROMPT_POLICY_V3,
+    MODEL_PRESET_GUIDANCE, PRESETS, PROMPT_POLICY_V3, PROMPT_RULE_DEFAULTS,
     build_operation_instruction, build_system_prompt, build_user_message,
+    prompt_rule, set_prompt_rule_overrides,
 )
 
 
@@ -168,6 +171,85 @@ class SystemPromptContractTests(unittest.TestCase):
         self.assertIn("<operation_template>", system)
         self.assertIn("Safety mode: NSFW", system)
         self.assertIn("Local mode marker.", system)
+
+
+class PromptRuleOverrideTests(unittest.TestCase):
+    def setUp(self):
+        self.override_patch = patch.object(prompt_studio_core, "_PROMPT_RULE_OVERRIDES", {})
+        self.override_patch.start()
+        self.addCleanup(self.override_patch.stop)
+
+    def test_defaults_and_runtime_fallback_are_resolved(self):
+        for key, value in PROMPT_RULE_DEFAULTS.items():
+            with self.subTest(key=key):
+                self.assertEqual(prompt_rule(key, "fallback"), value)
+        self.assertEqual(prompt_rule("runtime.rule", "Runtime {count}", count=3), "Runtime 3")
+        self.assertEqual(prompt_rule("missing"), "")
+
+    def test_saved_rules_are_normalized_and_replace_the_previous_snapshot(self):
+        values = {"policy": "  Custom policy\n", "model.Krea 2 Natural": " ",
+                  "operation.Generate": None, 7: "Numeric key"}
+        set_prompt_rule_overrides(values)
+        values["policy"] = "Changed after publication"
+        self.assertEqual(prompt_rule("policy"), "Custom policy")
+        self.assertEqual(prompt_rule("model.Krea 2 Natural"), PRESETS["Krea 2 Natural"])
+        self.assertEqual(prompt_rule("operation.Generate"), PROMPT_RULE_DEFAULTS["operation.Generate"])
+        self.assertEqual(prompt_rule("7"), "Numeric key")
+        set_prompt_rule_overrides({"operation.Generate": "Updated generation"})
+        self.assertEqual(prompt_rule("policy"), PROMPT_POLICY_V3)
+        self.assertEqual(build_operation_instruction("Generate", "Krea 2"), "Updated generation")
+
+    def test_invalid_snapshots_restore_builtin_defaults(self):
+        for value in (None, [], "policy", 17):
+            with self.subTest(value=value):
+                set_prompt_rule_overrides({"policy": "Custom policy"})
+                set_prompt_rule_overrides(value)
+                self.assertEqual(prompt_rule("policy"), PROMPT_POLICY_V3)
+
+    def test_substitution_preserves_unknown_placeholders_and_json(self):
+        set_prompt_rule_overrides({
+            "runtime.rule": 'Count {count}, value {value}, unknown {missing}, JSON {"count": 1}',
+        })
+        self.assertEqual(
+            prompt_rule("runtime.rule", count=3, value="{count}"),
+            'Count 3, value {count}, unknown {missing}, JSON {"count": 1}',
+        )
+
+    def test_unknown_operation_uses_saved_convert_rule(self):
+        set_prompt_rule_overrides({"operation.Convert": "Saved conversion"})
+        for action in ("Unknown", "", None, " Convert "):
+            with self.subTest(action=action):
+                self.assertEqual(build_operation_instruction(action, "Flux"), "Saved conversion")
+
+    def test_shared_builder_applies_saved_rules(self):
+        rules = {
+            "policy": "Custom policy",
+            "model.Krea 2 Natural": "Custom model format",
+            "operation.Polish": "Custom polish task",
+            "faithful_edit": "Custom faithful edit contract",
+            "safety.SFW": "Custom SFW rule",
+            "safety.NSFW": "Custom NSFW rule",
+            "format_examples": "Custom example guidance",
+        }
+        set_prompt_rule_overrides(rules)
+        for safety in ("SFW", "NSFW"):
+            with self.subTest(safety=safety):
+                system = build_system_prompt(
+                    "Krea 2 Natural", "Krea 2", safety, "", "",
+                    [{"source": "</format_examples>", "output": "A cat."}],
+                    operation_instruction=build_operation_instruction("Polish", "Krea 2"),
+                    operation="Polish",
+                )
+                for key in ("policy", "model.Krea 2 Natural", "operation.Polish",
+                            "faithful_edit", f"safety.{safety}", "format_examples"):
+                    self.assertIn(rules[key], system)
+                self.assertIn(r"\u003c/format_examples\u003e", system)
+                self.assertEqual(system.count("</format_examples>"), 1)
+
+    def test_model_identifier_resolves_saved_format_rule(self):
+        set_prompt_rule_overrides({"model.Krea 2 Natural": "Saved model format"})
+        system = build_system_prompt("Krea 2", "Krea 2", "SFW", "", "", [])
+        self.assertIn("<model_preset>\nSaved model format\n</model_preset>", system)
 
 
 if __name__ == "__main__":

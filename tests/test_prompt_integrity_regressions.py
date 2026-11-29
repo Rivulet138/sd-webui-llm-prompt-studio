@@ -1,5 +1,4 @@
 """Independent regressions for prompt cleanup, conversion and saved rules."""
-import ast
 import json
 import logging
 import re
@@ -19,6 +18,7 @@ from prompt_studio_core import (
     regional_format,
 )
 from prompt_studio_generation import CandidateQualityError, run_llm_generation
+from test_queue_regressions import ui_functions
 
 
 def ui_api(**overrides):
@@ -26,10 +26,6 @@ def ui_api(**overrides):
     names = {"_coerce_bool", "_finalize_generated_prompt", "_prompt_quality_score",
              "_immutable_technical_tokens", "_strip_immutable_technical_tokens",
              "_restore_immutable_technical_tokens", "_run_llm_generation", "_expand_or_polish"}
-    tree = ast.parse((ROOT / "scripts" / "prompt_studio_ui.py").read_text(encoding="utf-8"))
-    module = ast.Module(body=[node for node in tree.body
-                             if isinstance(node, ast.FunctionDef) and node.name in names],
-                        type_ignores=[])
     namespace = dict(
         re=re, LOGGER=logging.getLogger(__name__), CandidateQualityError=CandidateQualityError,
         _canonical_preset=lambda value: str(value or "").strip(),
@@ -52,8 +48,7 @@ def ui_api(**overrides):
         build_system_prompt=build_system_prompt,
     )
     namespace.update(overrides)
-    exec(compile(module, str(ROOT / "scripts" / "prompt_studio_ui.py"), "exec"), namespace)  # noqa: S102 - loads selected repository functions into an isolated test namespace
-    return SimpleNamespace(**namespace)
+    return ui_functions(*names, **namespace)
 
 
 def generate(source, responses, finalize, quality=None, **options):

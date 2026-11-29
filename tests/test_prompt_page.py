@@ -7,8 +7,11 @@ import unittest
 import uuid
 from collections.abc import Iterable
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 from test_queue_regressions import StudioDB, ui_functions
+import prompt_studio_core as core
 from prompt_studio_core import _cosine, _tokens, build_operation_instruction, build_system_prompt
 from prompt_studio_diversity import diversity_report, format_report
 
@@ -18,6 +21,9 @@ CONSTANTS = (
     "_DIVERSITY_CONTROL_KEYS",
     "_MAX_CONTENT_SIMILARITY",
     "_MAX_DIVERSITY_RETRIES",
+    "_PROMPT_RULE_SETTINGS_KEY",
+    "_PROMPT_RULE_DEFAULTS",
+    "_PROMPT_RULE_CHOICES",
 )
 
 FUNCTIONS = (
@@ -28,6 +34,10 @@ FUNCTIONS = (
     "_reset_diversity_settings",
     "_prompt_preview_text",
     "_diversity_report_markdown",
+    "_prompt_rule_editor",
+    "_save_prompt_rule",
+    "_reset_prompt_rule",
+    "_prompt_requirements_update",
 )
 
 WORKFLOW = {
@@ -45,10 +55,18 @@ class PromptPageTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.db = StudioDB(Path(self.tmp.name) / "prompt-page.db")
+        self.addCleanup(core.set_prompt_rule_overrides, dict(core._PROMPT_RULE_OVERRIDES))
+        core.set_prompt_rule_overrides({})
+        self.save_workflow = Mock()
         self.api = ui_functions(
             *FUNCTIONS,
             constants=CONSTANTS,
             DB=self.db,
+            PROMPT_RULE_DEFAULTS=core.PROMPT_RULE_DEFAULTS,
+            set_prompt_rule_overrides=core.set_prompt_rule_overrides,
+            _PROMPT_RULE_SETTINGS_LOCK=threading.Lock(),
+            gr=SimpleNamespace(update=lambda **kwargs: kwargs, EventData=object),
+            _save_workflow_values=self.save_workflow,
             _tokens=_tokens,
             _cosine=_cosine,
             Counter=collections.Counter,
@@ -65,6 +83,66 @@ class PromptPageTests(unittest.TestCase):
             _resolve_preset_model=lambda preset, model: (preset, model),
             _aligned_preset=lambda preset, model: (preset, False),
         )
+
+    def test_rule_save_updates_the_editor_and_runtime_and_reset_removes_override(self):
+        self.db.set_setting(self.api._PROMPT_RULE_SETTINGS_KEY, {"model.Anima Tags": "keep anima"})
+        value, status = self.api._save_prompt_rule("全局规则", "  Custom policy {subject}  ")
+        self.assertEqual(value, "Custom policy {subject}")
+        self.assertIn("已保存", status)
+        self.assertEqual(core.prompt_rule("policy"), value)
+        self.assertEqual(self.db.get_setting(self.api._PROMPT_RULE_SETTINGS_KEY),
+                         {"policy": value, "model.Anima Tags": "keep anima"})
+
+        value, status = self.api._reset_prompt_rule("policy")
+        self.assertEqual(value, core.PROMPT_RULE_DEFAULTS["policy"])
+        self.assertIn("默认", status)
+        self.assertEqual(core.prompt_rule("policy"), value)
+        self.assertEqual(self.db.get_setting(self.api._PROMPT_RULE_SETTINGS_KEY),
+                         {"model.Anima Tags": "keep anima"})
+        self.assertEqual(core.prompt_rule("model.Anima Tags"), "keep anima")
+
+    def test_default_rule_text_removes_only_its_override(self):
+        self.api._save_prompt_rule("inline", "Custom inline contract")
+        value, _ = self.api._save_prompt_rule("inline", self.api._PROMPT_RULE_DEFAULTS["inline"])
+        self.assertEqual(value, self.api._PROMPT_RULE_DEFAULTS["inline"])
+        self.assertNotIn("inline", self.db.get_setting(self.api._PROMPT_RULE_SETTINGS_KEY))
+
+    def test_unknown_and_overlong_rules_leave_stored_and_runtime_rules_intact(self):
+        self.api._save_prompt_rule("policy", "saved policy")
+        for key, text in (("unknown", "replacement"), ("policy", "x" * 100001)):
+            with self.subTest(key=key):
+                value, status = self.api._save_prompt_rule(key, text)
+                self.assertEqual(value, {})
+                self.assertTrue(status)
+                self.assertEqual(self.db.get_setting(self.api._PROMPT_RULE_SETTINGS_KEY),
+                                 {"policy": "saved policy"})
+                self.assertEqual(core.prompt_rule("policy"), "saved policy")
+
+    def test_requirements_load_reads_saved_values_and_explicit_save_trims_inputs(self):
+        self.api._prompt_requirements_update.__globals__["_workflow_settings"] = lambda: {
+            **WORKFLOW, "nsfw_injection": "saved injection", "user_instruction": "saved instruction",
+        }
+        load = SimpleNamespace(target=None)
+        self.assertEqual(self.api._prompt_requirements_update("incoming", "incoming", load),
+                         ("saved injection", "saved instruction", ""))
+        self.save_workflow.assert_not_called()
+
+        save = SimpleNamespace(target=SimpleNamespace(elem_id="llm_prompt_studio_prompt_requirements_save"))
+        self.assertEqual(self.api._prompt_requirements_update(" injection ", " instruction ", save),
+                         ("injection", "instruction", "已保存。"))
+        self.save_workflow.assert_called_once_with({"nsfw_injection": "injection", "user_instruction": "instruction"})
+
+    def test_requirements_reject_overlong_instruction_and_report_storage_failure(self):
+        save = SimpleNamespace(target=SimpleNamespace(elem_id="llm_prompt_studio_prompt_requirements_save"))
+        injection, instruction, status = self.api._prompt_requirements_update("injection", "x" * 8001, save)
+        self.assertEqual((injection, instruction), ({}, {}))
+        self.assertIn("8000", status)
+        self.save_workflow.assert_not_called()
+        self.save_workflow.side_effect = ValueError("storage error")
+        with self.assertLogs(level="ERROR"):
+            injection, instruction, status = self.api._prompt_requirements_update("injection", "instruction", save)
+        self.assertEqual((injection, instruction), ({}, {}))
+        self.assertIn("storage error", status)
 
     # -- diversity controls -------------------------------------------------
     def test_save_clamps_out_of_range_values(self):

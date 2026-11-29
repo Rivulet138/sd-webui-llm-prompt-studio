@@ -11,7 +11,7 @@ class SystemProfileRoutingTests(unittest.TestCase):
     def profile_api(self, workflow=None, profiles=None):
         settings = {"workflow_settings_v1": dict(workflow or {}),
                     "prompt_system_profiles_v1": dict(profiles or {})}
-        db = SimpleNamespace(get_setting=lambda key, default=None: settings.get(key, default),
+        db = SimpleNamespace(get_setting=Mock(side_effect=lambda key, default=None: settings.get(key, default)),
                              set_setting=lambda key, value: settings.__setitem__(key, value))
         api = ui_functions(
             "_canonical_preset", "_canonical_base_model", "_resolve_preset_model",
@@ -20,14 +20,17 @@ class SystemProfileRoutingTests(unittest.TestCase):
             "_preset_text", "_system_prompt_editor_value", "_system_prompt_override_value",
             "_system_prompt_profile_key", "_system_prompt_profiles", "_stored_system_prompt_profile", "_load_system_prompt_profile",
             "_save_system_prompt_profile", "_reset_system_prompt_profile",
-            "_prompt_profile_change", "_prompt_profile_save", "_prompt_profile_reset",
+            "_system_prompt_profile_snapshot", "_prompt_profile_change", "_prompt_profile_select",
+            "_prompt_profile_save", "_prompt_profile_reset",
             "_inline_cache_transform", "_prompt_preview_text",
             constants=("PRESET_UI_CHOICES", "MODEL_UI_CHOICES", "OUTPUT_UI_CHOICES",
                        "PRESET_VALUE_ALIASES", "BASE_MODEL_VALUE_ALIASES", "OUTPUT_VALUE_ALIASES",
                        "MODEL_PRESET_SELECTIONS", "MODEL_PRESET_UI_CHOICES",
                        "MODEL_PRESET_VALUE_ALIASES", "WORKFLOW_DEFAULTS",
                        "_SYSTEM_PROMPT_PROFILES_SETTING"),
-            DB=db, PRESETS=PRESETS, DEFAULT_WILDCARDS="unused", gr=SimpleNamespace(update=lambda: {"update": True}),
+            DB=db, PRESETS=PRESETS, DEFAULT_WILDCARDS="unused",
+            gr=SimpleNamespace(update=lambda: {"update": True}, EventData=object),
+            _prompt_rule_editor=Mock(side_effect=lambda key: "rule for " + key),
             _canonical_action=lambda value: value,
             _transform_llm_settings=lambda: dict(provider="fake", endpoint="local", model="fake",
                 temperature=0.0, timeout=90, max_tokens=1000, send_temperature=False),
@@ -35,6 +38,58 @@ class SystemProfileRoutingTests(unittest.TestCase):
             build_system_prompt=Mock(return_value="preview"),
             build_operation_instruction=lambda action, model: action + ":" + model)
         return api, settings
+
+    def test_snapshot_restores_each_profile_and_keeps_the_current_owned_edit(self):
+        profiles = {"Anima Tags\x1fAnima": "saved anima", "Krea 2 Natural\x1fKrea 2": "saved krea"}
+        api, settings = self.profile_api(dict(preset="Anima Tags", base_model="Anima",
+            system_override="unsaved anima", system_profile_key="Anima Tags\x1fAnima"), profiles)
+        snapshot = api._system_prompt_profile_snapshot()
+        self.assertEqual(snapshot["Anima"], "unsaved anima")
+        self.assertEqual(snapshot["Krea 2"], "saved krea")
+        self.assertEqual(snapshot["Natural Language"], "")
+        self.assertEqual(set(snapshot), set(api.MODEL_PRESET_SELECTIONS))
+        self.assertEqual(settings["prompt_system_profiles_v1"], profiles)
+
+    def test_dropdown_selection_uses_snapshot_and_synchronizes_both_editors(self):
+        api, _ = self.profile_api()
+        snapshot = {"Anima": "anima supplement", "Krea 2": "krea supplement"}
+        db = api._prompt_profile_select.__globals__["DB"]
+        for target, expected_selection, expected_preset, expected_model, expected_text in (
+                ("llm_prompt_studio_model_preset", "Anima", "Anima Tags", "Anima", "anima supplement"),
+                ("llm_prompt_studio_prompt_model_preset", "Krea 2", "Krea 2 Natural", "Krea 2", "krea supplement")):
+            with self.subTest(target=target):
+                db.get_setting.reset_mock()
+                result = api._prompt_profile_select("Anima", "Krea 2", snapshot,
+                    SimpleNamespace(target=SimpleNamespace(elem_id=target)))
+                self.assertEqual(result[:6], (expected_preset, expected_model, expected_text, expected_text,
+                                             expected_text, expected_text))
+                self.assertEqual(result[6:8], (expected_selection, expected_selection))
+                self.assertIs(result[8], snapshot)
+                self.assertEqual(result[9:], ("model." + expected_preset, "rule for model." + expected_preset))
+                db.get_setting.assert_not_called()
+
+    def test_page_load_refreshes_the_snapshot_from_saved_workflow(self):
+        api, _ = self.profile_api(dict(preset="Anima Tags", base_model="Anima"),
+                                  {"Anima Tags\x1fAnima": "saved anima"})
+        result = api._prompt_profile_select("Krea 2", "Krea 2", {"Anima": "stale"}, SimpleNamespace(target=None))
+        self.assertEqual(result[:4], ("Anima Tags", "Anima", "saved anima", "saved anima"))
+        self.assertEqual(result[6:8], ("Anima", "Anima"))
+        self.assertEqual(result[8]["Anima"], "saved anima")
+
+    def test_profile_save_and_reset_refresh_the_selection_snapshot(self):
+        api, settings = self.profile_api(profiles={"Krea 2 Natural\x1fKrea 2": "keep krea"})
+        saved = api._prompt_profile_save("Anima", "saved anima")
+        self.assertEqual(len(saved), 6)
+        self.assertEqual(saved[0], "saved anima")
+        self.assertEqual(saved[2:5], ("saved anima", "saved anima", "saved anima"))
+        self.assertEqual(saved[5]["Anima"], "saved anima")
+        self.assertEqual(saved[5]["Krea 2"], "keep krea")
+        reset = api._prompt_profile_reset("Anima")
+        self.assertEqual(reset[:2], ("", ""))
+        self.assertEqual(reset[3:5], ("", ""))
+        self.assertEqual(reset[5]["Anima"], "")
+        self.assertEqual(reset[5]["Krea 2"], "keep krea")
+        self.assertEqual(settings["prompt_system_profiles_v1"], {"Krea 2 Natural\x1fKrea 2": "keep krea"})
 
     def test_keys_follow_the_selected_format_without_model_adaptation(self):
         api, _ = self.profile_api()

@@ -1,13 +1,10 @@
 """Standalone UI settings regressions with temporary stores and fake providers."""
-import ast
-import logging
 from pathlib import Path
 import random
 import sys
 import tempfile
 import threading
 from types import SimpleNamespace
-from typing import Any
 import unittest
 from unittest.mock import Mock
 
@@ -15,24 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from prompt_studio_core import LLMRequestError, StudioDB
 from prompt_studio_generation import run_llm_generation
-
-
-def ui_functions(*names, constants=(), **context):
-    """Load only the requested callbacks, without importing Forge or Gradio."""
-    source_path = ROOT / "scripts/prompt_studio_ui.py"
-    tree = ast.parse(source_path.read_text(encoding="utf-8"))
-    selected = []
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name in names:
-            selected.append(node)
-        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            if any(getattr(target, "id", None) in constants for target in targets):
-                selected.append(node)
-    namespace = dict(Any=Any, LOGGER=logging.getLogger(__name__))
-    namespace.update(context)
-    exec(compile(ast.Module(body=selected, type_ignores=[]), str(source_path), "exec"), namespace)  # noqa: S102 - loads selected repository functions into an isolated test namespace
-    return SimpleNamespace(**namespace)
+from test_queue_regressions import ui_functions
 
 
 class TemplateDimensionTests(unittest.TestCase):

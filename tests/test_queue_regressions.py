@@ -17,7 +17,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from prompt_studio_core import MODEL_PRESET_FORMATS, StudioDB
+from prompt_studio_core import MODEL_PRESET_FORMATS, StudioDB, prompt_rule
 from prompt_studio_core import normalize_sampling
 from prompt_studio_native_cache import extract_claim, merge_prompt, validate_slot
 
@@ -25,13 +25,16 @@ from prompt_studio_native_cache import extract_claim, merge_prompt, validate_slo
 def ui_functions(*names, constants=(), **context):
     """Extract top-level functions (and any named module constants) for focused tests.
 
-    ``constants`` is opt-in: it lets a test pull a real module-level table (recipe
+    Runtime prompt templates are loaded with the real core rule resolver.
+    ``constants`` lets a test pull another real module-level table (recipe
     dimensions, stop-token sets, settings defaults) instead of copying it, so the
     test cannot drift away from the implementation. Collected nodes are executed in
     source order, which keeps cross-constant references valid.
     """
     tree = ast.parse((ROOT / "scripts/prompt_studio_ui.py").read_text(encoding="utf-8"))
-    wanted_constants = set(constants)
+    wanted_constants = set(constants) | {
+        "INLINE_DELTA_DIRECTIVE", "_COMPLETE_PROMPT_CONTRACT", "_RUNTIME_PROMPTS",
+    }
     selected = []
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
@@ -42,7 +45,8 @@ def ui_functions(*names, constants=(), **context):
                 selected.append(node)
     selected.sort(key=lambda node: (node.lineno, node.col_offset))
     namespace = dict(Any=Any, StudioDB=StudioDB, MODEL_PRESET_FORMATS=MODEL_PRESET_FORMATS, threading=threading, time=time, json=json, re=re,
-                     hashlib=hashlib, uuid=uuid, LOGGER=logging.getLogger("queue-test"), MAX_SERVER_QUEUE_REQUESTS=5000)
+                     hashlib=hashlib, uuid=uuid, prompt_rule=prompt_rule,
+                     LOGGER=logging.getLogger("queue-test"), MAX_SERVER_QUEUE_REQUESTS=5000)
     namespace.update(context)
     exec(compile(ast.Module(body=selected, type_ignores=[]), str(ROOT / "scripts/prompt_studio_ui.py"), "exec"), namespace)  # noqa: S102 - loads selected repository functions into an isolated test namespace
     return SimpleNamespace(**namespace)

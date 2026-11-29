@@ -6913,7 +6913,7 @@ def on_ui_tabs():
                     batch_cancel = gr.Button("停止", variant="stop", elem_id="llm_prompt_studio_generation_stop")
                 batch_status = gr.Markdown("", elem_id="llm_prompt_studio_batch_status", elem_classes=["lps-status"])
                 output = gr.Textbox(label="生成结果", lines=8, max_lines=40, elem_id="llm_prompt_studio_output", elem_classes=["lps-output"])
-                system_preview = gr.Textbox(visible=False, elem_id="llm_prompt_studio_system_preview")
+                gr.Textbox(visible=False, elem_id="llm_prompt_studio_system_preview")
                 batch_task_id = gr.State(lambda: uuid.uuid4().hex)
                 batch_issue_state = gr.State([])
                 batch_queue = gr.Dataframe(

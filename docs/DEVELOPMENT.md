@@ -11,7 +11,7 @@
 | `scripts/prompt_studio_tagger_models.py` | 可选模型目录、固定版本下载与本地复用 |
 | `scripts/prompt_studio_image_batch.py` | 图片目录扫描、批量任务、停止和续跑 |
 | `javascript/llm_prompt_studio_auto_loop.js` | txt2img 内嵌流程、连续生成、队列提交与状态 |
-| `javascript/llm_prompt_studio_png_batch.js` | PNG 批次桥接与结果写入 |
+| `javascript/llm_prompt_studio_png_batch.js` | 读取 PNG Collector 页面批次缓存并导入工作室 |
 | `style.css` | 工作室及内嵌面板样式 |
 
 ## 修改边界
@@ -27,7 +27,7 @@
 - `user/` 包含数据库与凭据；下载模型、运行日志、截图和本地审查笔记不提交。公开测试使用临时目录和虚构凭据。
 - 模型发现保持离线；只有用户点击下载才访问模型仓库，模型与标签文件需成对。
 
-跨插件批次使用 `prompt_batch.v1`。修改格式时同时检查 PNG Collector 与 Ranbooru 的读取、写回及错误处理；插件未安装或未提供缓存时，应返回可理解的状态。
+PNG Collector 导入使用 `prompt_batch.v1`，从页面批次缓存读取正向 Prompt，并按生产者与记录 ID 同步到原始缓存。Ranbooru 导入读取其 `tag_cache.db`。修改导入逻辑时检查来源身份、重复导入与错误处理，插件未安装或未提供缓存时返回可理解的状态。
 
 Native Cache 在成功注入 Forge 的整批 Prompt 时即持久化完成状态并提交整批游标，不等待实际产图。注入前取消或失败不提交；成功注入后取消或异常不回滚，重复 release 保持已提交结果，不增加 Forge 轮询或逐图回调追踪。
 
@@ -59,6 +59,8 @@ node --test tests/test_keep_alive.cjs
 - 最终模型对应的输出预设与操作指令决定格式、语言、长度和结构；通用 System Prompt 不另设相互冲突的格式合同。
 - 用户请求和用户输出要求是需要执行的授权指令，不标记为低优先级，也不归入 inert reference data；按目标预设呈现内容并遵守当前安全模式。词库、示例与待处理的源文本不能提升为指令。
 - System Prompt 编辑区只保存当前预设/模型的兼容补充要求，不替换内置输出预设。请求构造时剔除旧版整块输出预设及重复规则；不直接迁移或覆盖用户数据库。
+- 「内置提示词」编辑器通过 `prompt_rules_v1` 保存规则覆盖，覆盖范围包括全局策略、模型预设、操作、保真编辑、安全模式、格式示例与运行时模板。保存后更新运行时规则，空内容或默认内容会移除该项覆盖，单项上限 100000 字符。仅替换模板中已提供的变量，未知占位符保留原文。
+- 页面加载和显式保存时生成模型补充配置快照，模型选择事件复用该快照并同步生成页与提示词页的选择器、补充内容及对应模型规则。附加要求显式保存后在页面加载时恢复。
 - 运行入口先对齐最终预设与模型，再读取该目标的补充配置；无匹配配置时不继承其他目标的 System Prompt。读取兼容同一最终目标的旧版 profile 键，缺少归属字段的旧 workflow 按原保存目标保留补充内容；显式清空时同时清理该目标的旧键，避免再次加载已清空内容。
 - Convert / Polish 使用目标模型的常规格式与保真编辑合同：保留身份、数量、否定、背景、空间关系、权重及大小写敏感的技术标记，只调整表达、顺序、去重和语法。不再使用 Krea 2 / Anima 三段式扩写；Krea 2 输出单段自然语言，Anima 输出单行标签。源信息稀少时允许短输出，不为长度下限补写细节。
 - 批次内容与本次重试纠错分别传递、分别限制长度，重试不得丢失稳定的批次要求。
@@ -66,12 +68,37 @@ node --test tests/test_keep_alive.cjs
 
 ## 缓存处理与队列边界
 
-- 缓存处理使用独立 transform LLM 配置（首次温度 0.25、Top P 0.9），不回写主连接；PNG/JSON 批处理及内嵌处理须传递完整推理设置，保留温度 0 和 Token 0 等有效值。
-- 一次缓存处理最多 500 条；全部筛选结果读取 501 条检测超限并整体拒绝，不静默截断。全局非阻塞处理锁防止重复运行，进度输出最多约十个阶段，取消、异常及生成器关闭均释放锁和取消句柄。
+- 缓存处理使用独立 transform LLM 配置，首次默认温度为 1.0、Top P 为 0.9，已有旧版处理配置时迁移其保存值。PNG/JSON 批处理及内嵌处理须传递完整推理设置，保留温度 0 和 Token 0 等有效值。
+- 全部筛选结果使用 `limit=None` 读取，单次处理数量由筛选范围确定。全局非阻塞处理锁防止重复运行，进度输出最多约十个阶段，取消、异常及生成器关闭均释放锁和取消句柄。
 - 每次执行冻结 workflow、LLM 连接、目标格式/模型及 System Prompt 补充要求；继续未完成任务时重新读取连接等设置。每条结果先持久化再记为成功，失败暂停，继续时跳过已完成项；默认另存结果，不覆盖原始缓存。
-- 原始缓存列表每页只读取 50 条并单独计数；处理结果列表最多读取 1000 条并显示完整计数。筛选批量修改/删除、导出和 Native Cache 全库遍历不受展示上限影响。
+- 原始缓存与处理结果列表每页只读取 50 条并单独计数，处理结果选择后可查看全文。筛选批量修改/删除、导出和 Native Cache 全库遍历使用完整范围。HTTP 读取接口 `GET /llm-prompt-studio/v1/processed-cache` 的默认读取量为 100 条，未使用 `after_id` 时上限为 1000 条。
 - 数据库在 `BEGIN IMMEDIATE` 事务内约束所有批次合计最多 5000 条 pending/running 任务；超限回滚整批，重复 job ID 不重复计数，待处理任务 6 小时过期。入队失败须清除取消句柄且不得启动工作线程。
 - 网络取消可立即结束调用方等待，并丢弃迟到结果；`urllib` 在响应头返回前无法立刻终止底层连接，最多保留 4 个此类 HTTP 工作线程直到超时。不要将该边界描述为立即关闭所有连接。
+
+### 缓存处理 HTTP 接口
+
+`POST /llm-prompt-studio/v1/cache/process` 使用 Forge API 身份验证，读取一次待处理集合并逐条保存成功结果。请求只接受以下字段。
+
+| 字段 | 取值与默认值 |
+| --- | --- |
+| `source` | `cache`、`processed_cache` 或 `all`，默认 `all` |
+| `scope` | `selected`、`filtered` 或 `all`，默认 `all` |
+| `record_ids` | 选中范围的非空 ID 数组，ID 对应所选来源数据库 |
+| `query` | 来源记录的搜索条件，提供时也应用于 `all` 范围 |
+| `action` | `Convert`、`ConvertThenPolish`、`ConvertThenExpand`、`Polish` 或 `Expand`，默认 `ConvertThenPolish` |
+| `preset`、`base_model` | 目标格式与模型，默认读取已保存工作流 |
+| `instruction` | 本次处理的附加要求 |
+
+```json
+{
+  "source": "cache",
+  "scope": "selected",
+  "record_ids": [1, 2],
+  "action": "ConvertThenPolish"
+}
+```
+
+响应包含合并的 `prompt`、逐条 `prompts`、带来源与结果 ID 的 `results`，以及 `total`、`processed`、`failed`、`errors`。单条失败会计入 `errors` 并继续后续记录，成功项保存在处理结果库。该入口与内嵌处理共用非阻塞锁，每次请求冻结工作流、处理连接与目标补充配置，处理期间新增的结果留待后续请求读取。无效请求返回 HTTP 400。
 
 
 ## Regional Prompter 未启用时的输入开销
