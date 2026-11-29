@@ -42,6 +42,7 @@ from prompt_studio_diversity import (
 )
 
 from prompt_studio_core import (
+    PROMPT_RULE_DEFAULTS, prompt_rule, set_prompt_rule_overrides,
     MODEL_PRESET_FORMATS, MODEL_PRESET_GUIDANCE, DEFAULT_WILDCARDS, PRESETS, PROCESSED_DB_PATH, PROVIDER_PROFILES, CredentialStore, StudioDB,
     build_system_prompt, build_user_message, build_operation_instruction, call_llm, get_provider_profile, is_sfw_output,
     LLMRequestError, discover_provider_models,
@@ -56,6 +57,9 @@ DB = StudioDB()
 RESULT_DB = StudioDB(PROCESSED_DB_PATH)
 CREDENTIALS = CredentialStore()
 LOGGER = logging.getLogger(__name__)
+_PROMPT_RULE_SETTINGS_KEY = "prompt_rules_v1"
+_PROMPT_RULE_SETTINGS_LOCK = threading.Lock()
+set_prompt_rule_overrides(DB.get_setting(_PROMPT_RULE_SETTINGS_KEY, {}))
 # TTL bookkeeping only; full recoverable contexts are read from DB.
 _NATIVE_CACHE_CONTEXTS: dict[str, dict[str, Any]] = {}
 _NATIVE_CACHE_CONTEXT_LOCK = threading.RLock()
@@ -102,7 +106,7 @@ DEFAULT_LLM_SETTINGS = {
     "provider": "OpenAI Compatible",
     "endpoint": "http://127.0.0.1:1234/v1",
     "model": "",
-    "temperature": 1.0,
+    "temperature": 1.2,
     "top_p": None,
     "top_k": None,
     "timeout": 90,
@@ -119,12 +123,10 @@ DEFAULT_LLM_SETTINGS = {
     "model_version": "",
 }
 LLM_CONNECTION_SETTINGS_VERSION = 7
-HANDOFF_INFERENCE_SETTINGS_VERSION = 1
 PROCESSED_CACHE_INFERENCE_SETTINGS_VERSION = 1
 TRANSFORM_LLM_SETTINGS_VERSION = 1
 TRANSFORM_LLM_SETTINGS_KEY = "transform_llm_settings_v1"
 MAX_SERVER_QUEUE_REQUESTS = 5000
-MAX_CACHE_TRANSFORM_RECORDS = 500
 SERVER_QUEUE_PENDING_TTL = 6 * 60 * 60
 GENERAL_CREATIVE_REQUEST_TEMPLATE = """围绕原始 Prompt 的核心主体，创作一条全新、独立成图的日系插画方向。
 
@@ -150,6 +152,100 @@ Do not alter, translate, duplicate or include any technical token (for example <
 Vary only aspects explicitly open to variation in the user's request, without contradicting the fixed text. Do not add unrelated subjects, props, settings, weather or lighting merely for variety.
 When FIXED PROMPT is empty, return one complete, directly usable English image prompt that follows the user's request.
 Either way: prompt text only — no title, explanation, analysis, alternatives or meta commentary."""
+_COMPLETE_PROMPT_CONTRACT = (
+    "Return one independently usable prompt for one image, not a checklist, storyboard or collage."
+)
+_RUNTIME_PROMPTS = {
+    "inline": INLINE_DELTA_DIRECTIVE,
+    "batch": (
+        _COMPLETE_PROMPT_CONTRACT + " "
+        "Optional variation lenses: {lenses}. Use only lenses allowed by the request. "
+        "Prefer distinct compatible choices when possible; if no meaningful variation is allowed, stay concise. "
+        "独立请求标识: {nonce}."
+    ),
+    "inline_batch": (
+        "Independent single-image inline request. " + _COMPLETE_PROMPT_CONTRACT + " "
+        "Optional underused variation lenses: {lenses}. Use a lens only if the request permits that dimension; do not introduce unrelated elements for variety. "
+        "Use static vocabulary only as a reference. Independent request id: {nonce}."
+    ),
+    "recipe": (
+        "OPTIONAL LOCAL RECIPE for this single item (sampled in code from the indexed local "
+        "lexicon). Use a listed hint only when it naturally supports this one image; keep the subject, "
+        "identity, clothing, LoRA and explicit user constraints exactly as supplied. If a listed "
+        "item is unrelated, adds clutter, or contradicts the fixed source or an explicit requirement, "
+        "drop that item without replacement instead of changing the fixed content:\n{items}\n"
+        "Keep the result inside this profile's length budget, and never introduce art-style, "
+        "medium, quality or artist words (for example masterpiece, best quality, 8k, artstation, "
+        "octane, cinematic lighting, or any artist or studio name): they compete with the "
+        "checkpoint instead of describing the picture."
+    ),
+    "coverage.generate": (
+        "Optional coverage context already used in this batch: {terms}. "
+        "Avoid repeating these concepts only where the request allows variation."
+    ),
+    "coverage.process": (
+        "COVERAGE SO FAR in this batch: {terms}. "
+        "Use it only as context; vary only dimensions explicitly left open by the user. "
+        "Do not change fixed facts or add unrelated details to avoid repetition."
+    ),
+    "batch.process": (
+        "Preserve the core subject identity and all explicit user constraints. Vary only the dimensions named by the batch directive "
+        "(for example action, prop, scene, camera, or lighting); keep unlisted dimensions stable. Every item must be independently "
+        "usable as a complete prompt and must not mention the batch or previous items."
+    ),
+    "retry.generate.diversity": (
+        "DIVERSITY RETRY: the previous candidate repeated content that an earlier item of "
+        "this batch already used. Keep the subject, identity and every explicit constraint, "
+        "and vary only dimensions the request explicitly leaves open. "
+        "Recipe hints and variation lenses remain optional; do not invent unrelated details or change fixed facts for variety."
+    ),
+    "retry.generate.quality": (
+        "QUALITY RETRY: the previous result violated the selected output contract. "
+        "Return one valid payload, preserving every required technical token exactly."
+    ),
+    "retry.inline.quality": (
+        "QUALITY RETRY: the previous result violated the selected output contract. "
+        "Return only the expansion; fixed technical tokens stay in the source prefix and must not be repeated."
+    ),
+    "retry.generate.response": "RESPONSE RETRY: the previous provider response reached its output limit without assistant text; return one concise result directly and do not spend output on analysis or reasoning.",
+    "retry.process.diversity": (
+        "DIVERSITY RETRY {attempt}: the earlier candidate repeated content that "
+        "an item of this batch already used. Vary only dimensions the request explicitly "
+        "leaves open; preserve all fixed facts and do not add unrelated objects, settings or weather. "
+        "Follow the required output contract and return exactly one result."
+    ),
+    "retry.process.quality": (
+        "QUALITY RETRY {attempt}: the previous result violated the output contract "
+        "or dropped a fixed technical token. Return exactly one valid result and preserve each "
+        "required technical token verbatim."
+    ),
+    "retry.process.response": "RESPONSE RETRY: return one concise result directly and do not spend output on analysis or reasoning.",
+}
+_PROMPT_RULE_DEFAULTS = {**PROMPT_RULE_DEFAULTS, **_RUNTIME_PROMPTS}
+_PROMPT_RULE_CHOICES = [
+    ("全局规则", "policy"),
+    *((f"模型 · {name}", f"model.{key}") for name, key in [
+        ("Danbooru", "Danbooru Tags"), ("标签 + 自然语言", "Danbooru + Natural"),
+        ("自然语言", "Natural Language"), ("Pony / Illustrious", "Pony / Illustrious Tags"),
+        ("NoobAI", "NoobAI Tags"), ("Flux", "Flux Natural"),
+        ("Anima", "Anima Tags"), ("Krea 2", "Krea 2 Natural"),
+    ]),
+    *((f"操作 · {name}", f"operation.{key}") for name, key in [
+        ("生成", "Generate"), ("转换", "Convert"), ("扩展", "Expand"), ("润色", "Polish"),
+        ("转换并润色", "ConvertThenPolish"), ("转换并扩展", "ConvertThenExpand"),
+    ]),
+    ("保真规则", "faithful_edit"), ("SFW", "safety.SFW"), ("NSFW", "safety.NSFW"),
+    ("参考示例", "format_examples"), ("追加生成", "inline"),
+    ("批量生成", "batch"), ("批量追加", "inline_batch"), ("批量处理", "batch.process"),
+    ("词库配方", "recipe"), ("生成去重", "coverage.generate"), ("处理去重", "coverage.process"),
+    ("生成重试 · 重复", "retry.generate.diversity"),
+    ("生成重试 · 格式", "retry.generate.quality"),
+    ("生成重试 · 响应", "retry.generate.response"),
+    ("追加重试 · 格式", "retry.inline.quality"),
+    ("处理重试 · 重复", "retry.process.diversity"),
+    ("处理重试 · 格式", "retry.process.quality"),
+    ("处理重试 · 响应", "retry.process.response"),
+]
 PRESET_UI_CHOICES = [
     ("Danbooru 标签", "Danbooru Tags"),
     ("Danbooru + 自然语言", "Danbooru + Natural"),
@@ -333,9 +429,6 @@ _VARIATION_DIMENSIONS = (
     "silhouette and movement direction",
 )
 _BATCH_VARIATION_FOCI = _VARIATION_DIMENSIONS  # Backward-compatible test/API name; selection is no longer cyclic.
-_COMPLETE_PROMPT_CONTRACT = (
-    "Return one independently usable prompt for one image, not a checklist, storyboard or collage."
-)
 _MIN_INDEPENDENT_BATCH_TEMPERATURE = 1.25
 _MAX_BATCH_SIMILARITY = 0.62
 _MIN_DISTINCTIVE_OVERLAP = 0.40
@@ -437,13 +530,7 @@ def _independent_batch_directive(
     """Create a compact directive; batch memory, underused lenses and a sampled recipe drive diversity."""
     lenses = _choose_variation_lenses(used_lenses, count=2)
     nonce = uuid.uuid4().hex[:12]
-    return (
-        _COMPLETE_PROMPT_CONTRACT + " "
-        f"Optional variation lenses: {', '.join(lenses)}. Use only lenses allowed by the request. "
-        "Prefer distinct compatible choices when possible; if no meaningful variation is allowed, stay concise. "
-        f"独立请求标识: {nonce}."
-        + _recipe_directive_block(recipe)
-    )
+    return prompt_rule("batch", _RUNTIME_PROMPTS["batch"], lenses=", ".join(lenses), nonce=nonce) + _recipe_directive_block(recipe)
 
 
 def _independent_creative_directive(
@@ -453,13 +540,7 @@ def _independent_creative_directive(
     """Create the compact inline variation and conditional-completeness contract."""
     lenses = _choose_variation_lenses(used_lenses, count=2)
     nonce = uuid.uuid4().hex[:12]
-    return (
-        "Independent single-image inline request. " + _COMPLETE_PROMPT_CONTRACT + " "
-        f"Optional underused variation lenses: {', '.join(lenses)}. Use a lens only if the request permits that dimension; do not introduce unrelated elements for variety. "
-        "Use static vocabulary only as a reference. "
-        f"Independent request id: {nonce}."
-        + _recipe_directive_block(recipe)
-    )
+    return prompt_rule("inline_batch", _RUNTIME_PROMPTS["inline_batch"], lenses=", ".join(lenses), nonce=nonce) + _recipe_directive_block(recipe)
 
 
 def _distinctive_tokens(text: str, stable_source: str = "") -> set[str]:
@@ -613,7 +694,7 @@ _PROMPT_LAYER_NOTE = """提示词由用户要求和目标模型预设共同决�
 1. **用户图像请求与附加要求**：决定画面内容、风格和固定细节，是内容判断的依据。
 2. **模型预设**：统一决定语言、标签体系、格式、顺序、目标模型惯例、权重和质量锚点处理方式。
 3. **操作类型**：选择生成、转换、扩展或润色；具体任务边界由操作决定。
-4. **System Prompt 补充要求**：按当前预设与模型分别保存，仅补充兼容要求。
+4. **System Prompt**：按当前预设与模型分别保存，与模型预设及运行规则共同组成系统提示词。
 5. **词库与格式示例**：提供可选词汇或格式参考，不提供新的画面指令。
 6. **批次与安全设置**：只在对应模式启用时生效，不能覆盖用户明确要求。
 
@@ -672,6 +753,57 @@ def _reset_diversity_settings() -> tuple:
     return (*(defaults[key] for key in _DIVERSITY_CONTROL_KEYS), message)
 
 
+def _prompt_rule_editor(key):
+    key = dict(_PROMPT_RULE_CHOICES).get(key, key)
+    return prompt_rule(key, _PROMPT_RULE_DEFAULTS.get(key, ""))
+
+
+def _save_prompt_rule(key, text):
+    key = dict(_PROMPT_RULE_CHOICES).get(key, key)
+    if key not in _PROMPT_RULE_DEFAULTS:
+        return gr.update(), "请选择提示词。"
+    value = str(text or "").strip()
+    if len(value) > 100000:
+        return gr.update(), "最多 100000 字符。"
+    try:
+        with _PROMPT_RULE_SETTINGS_LOCK:
+            stored = DB.get_setting(_PROMPT_RULE_SETTINGS_KEY, {})
+            values = dict(stored) if isinstance(stored, dict) else {}
+            if value and value != _PROMPT_RULE_DEFAULTS[key]:
+                values[key] = value
+            else:
+                values.pop(key, None)
+            DB.set_setting(_PROMPT_RULE_SETTINGS_KEY, values)
+            set_prompt_rule_overrides(values)
+    except Exception as error:
+        LOGGER.exception("保存提示词失败")
+        return gr.update(), f"保存失败，{_safe_error(error)}"
+    return _prompt_rule_editor(key), "已保存，下次调用生效。"
+
+
+def _reset_prompt_rule(key):
+    editor, status = _save_prompt_rule(key, "")
+    if isinstance(editor, str):
+        status = "已恢复默认。"
+    return editor, status
+
+
+def _prompt_requirements_update(nsfw_injection, user_instruction, event: gr.EventData):
+    if getattr(event.target, "elem_id", None) != "llm_prompt_studio_prompt_requirements_save":
+        workflow = _workflow_settings()
+        return workflow["nsfw_injection"], workflow["user_instruction"], ""
+    injection = str(nsfw_injection or "").strip()
+    instruction = str(user_instruction or "").strip()
+    if len(instruction) > 8000:
+        return gr.update(), gr.update(), "用户要求最多 8000 字符。"
+    try:
+        _save_workflow_values({"nsfw_injection": injection, "user_instruction": instruction})
+    except Exception as error:
+        LOGGER.exception("保存附加要求失败")
+        return gr.update(), gr.update(), f"保存失败，{_safe_error(error)}"
+    return injection, instruction, "已保存。"
+
+
 def _prompt_preview_text() -> str:
     """Return the system prompt the next generation will actually send."""
     try:
@@ -698,7 +830,7 @@ def _diversity_report_markdown(limit=500) -> str:
         ]
         texts = [text for text in texts if text]
         if not texts:
-            return "缓存库为空，暂无可统计的提示词。"
+            return "缓存为空，暂无统计。"
         report = diversity_report(texts)
         return "**缓存库多样性**（最近 %d 条）\n\n```\n%s\n```" % (len(texts), format_report(report))
     except Exception as error:
@@ -960,18 +1092,7 @@ def _recipe_directive_block(recipe: Iterable[tuple[str, str, str]] | None) -> st
         f"- {_RECIPE_LABELS.get(dimension, dimension)}: {str(term).strip()}"
         for dimension, _name, term in items
     ]
-    return (
-        "\nOPTIONAL LOCAL RECIPE for this single item (sampled in code from the indexed local "
-        "lexicon). Use a listed hint only when it naturally supports this one image; keep the subject, "
-        "identity, clothing, LoRA and explicit user constraints exactly as supplied. If a listed "
-        "item is unrelated, adds clutter, or contradicts the fixed source or an explicit requirement, "
-        "drop that item without replacement instead of changing the fixed content:\n"
-        + "\n".join(lines)
-        + "\nKeep the result inside this profile's length budget, and never introduce art-style, "
-          "medium, quality or artist words (for example masterpiece, best quality, 8k, artstation, "
-          "octane, cinematic lighting, or any artist or studio name): they compete with the "
-          "checkpoint instead of describing the picture."
-    )
+    return "\n" + prompt_rule("recipe", _RUNTIME_PROMPTS["recipe"], items="\n".join(lines))
 
 
 _PNG_BATCH_CANCEL_EVENTS: dict[str, threading.Event] = {}
@@ -1469,13 +1590,16 @@ def _server_queue_cancel_ui(batch_id: str):
 CACHE_PAGE_SIZE = 50
 
 
+def _prompt_preview(value, limit=200):
+    text = str(value or "")
+    preview = " ".join(text[:limit].split())
+    return preview + ("…" if len(text) > limit else "")
+
+
 def _as_rows(records: list[dict[str, Any]]) -> list[list[Any]]:
-    def summary(value):
-        text = " ".join(str(value or "").split())
-        return text[:597] + "…" if len(text) > 600 else text
     return [[
         row.get("visible_position", ""), row["id"], row["output_mode"], row["base_model"],
-        summary(row["prompt"]),
+        _prompt_preview(row["prompt"]),
         row.get("source_kind", ""),
     ] for row in records[:CACHE_PAGE_SIZE]]
 
@@ -1483,9 +1607,7 @@ def _as_rows(records: list[dict[str, Any]]) -> list[list[Any]]:
 def _cache_choices(records: list[dict[str, Any]]) -> list[tuple[str, str]]:
     choices = []
     for row in records[:CACHE_PAGE_SIZE]:
-        preview = " ".join(str(row.get("prompt") or "").split())
-        if len(preview) > 72:
-            preview = preview[:69] + "..."
+        preview = _prompt_preview(row.get("prompt"), 72)
         choices.append((f"#{row['visible_position']} · ID {row['id']} · {preview}", str(row["id"])))
     return choices
 
@@ -1607,7 +1729,7 @@ def _save_ranbooru_link_settings(
         "natural_base_model": _canonical_base_model(natural_base_model),
     }
     DB.set_setting("ranbooru_link_v1", values)
-    return "Ranbooru 联动参数已保存，下次打开界面会自动填入。"
+    return "Ranbooru 设置已保存，下次自动恢复。"
 
 
 def _detect_ranbooru_cache():
@@ -1693,7 +1815,7 @@ def _save_workflow_values(updates: dict[str, Any]) -> str:
         values["system_override"] = _stored_system_prompt_profile(values["preset"], values["base_model"])
     values["system_profile_key"] = key
     DB.set_setting("workflow_settings_v1", {**values, "version": 2})
-    return "工作参数已保存。下次打开完整页和内嵌面板时会自动填入。"
+    return "参数已保存，工作室和内嵌面板下次自动恢复。"
 
 
 def _save_workflow_settings(
@@ -1729,7 +1851,7 @@ def _workflow_component_values(values: dict[str, Any]) -> list[Any]:
 
 def _reset_workflow_settings():
     DB.delete_setting("workflow_settings_v1")
-    return (*_workflow_component_values(WORKFLOW_DEFAULTS), "已恢复默认工作参数。下次打开界面也会使用默认值。")
+    return (*_workflow_component_values(WORKFLOW_DEFAULTS), "已恢复并保存默认参数。")
 
 
 def _connection_store() -> dict[str, Any]:
@@ -1862,60 +1984,6 @@ def _connection_settings(provider: str | None = None) -> dict[str, Any]:
     }
 
 
-def _handoff_inference_settings() -> dict[str, Any]:
-    """Return the isolated inference profile used for prompts received from other plugins."""
-    base = _connection_settings()
-    saved = DB.get_setting("handoff_inference_v1", {}) or {}
-    if not isinstance(saved, dict):
-        saved = {}
-    def bounded_number(name, default, low, high, cast):
-        try:
-            return max(low, min(cast(saved.get(name, default)), high))
-        except (TypeError, ValueError):
-            return default
-    try:
-        sampling = normalize_sampling(saved.get("top_p", base.get("top_p")), saved.get("top_k", base.get("top_k")))
-    except (TypeError, ValueError):
-        try:
-            sampling = normalize_sampling(base.get("top_p"), base.get("top_k"))
-        except (TypeError, ValueError):
-            sampling = {}
-    return {
-        **base,
-        "temperature": bounded_number("temperature", base["temperature"], 0.0, 2.0, float),
-        "timeout": bounded_number("timeout", base["timeout"], 5, 600, int),
-        "max_tokens": bounded_number("max_tokens", base["max_tokens"], 0, 262144, int),
-        "retry_count": bounded_number("retry_count", base["retry_count"], 0, 5, int),
-        "thinking_enabled": _coerce_bool(saved.get("thinking_enabled"), base["thinking_enabled"]),
-        "thinking_budget": bounded_number("thinking_budget", base["thinking_budget"], 0, 262144, int),
-        "reasoning_effort": str(saved.get("reasoning_effort", base["reasoning_effort"]) or "").strip(),
-        "send_temperature": _coerce_bool(saved.get("send_temperature"), base["send_temperature"]),
-        "top_p": sampling.get("top_p"),
-        "top_k": sampling.get("top_k"),
-    }
-
-
-def _save_handoff_inference_settings(temperature, timeout, max_tokens, retry_count, thinking_enabled, thinking_budget, reasoning_effort, send_temperature, top_p=None, top_k=None):
-    try:
-        values = {
-            "version": HANDOFF_INFERENCE_SETTINGS_VERSION,
-            "temperature": max(0.0, min(float(temperature), 2.0)),
-            "timeout": max(5, min(int(timeout), 600)),
-            "max_tokens": max(0, min(int(max_tokens), 262144)),
-            "retry_count": max(0, min(int(retry_count), 5)),
-        "thinking_enabled": _coerce_bool(thinking_enabled),
-            "thinking_budget": max(0, min(int(thinking_budget or 0), 262144)),
-            "reasoning_effort": str(reasoning_effort or "").strip(),
-        "send_temperature": _coerce_bool(send_temperature, True),
-            "top_p": normalize_sampling(top_p, None).get("top_p"),
-            "top_k": normalize_sampling(None, top_k).get("top_k"),
-        }
-    except (TypeError, ValueError) as error:
-        return f"外部原始 Prompt 参数保存失败：{_safe_error(error)}"
-    DB.set_setting("handoff_inference_v1", values)
-    return "外部原始 Prompt 的独立 LLM 推理参数已保存；仅影响交接箱处理。"
-
-
 def _processed_cache_inference_settings() -> dict[str, Any]:
     """Compatibility alias for the isolated transform/expand/polish profile."""
     return _transform_llm_settings()
@@ -1936,7 +2004,7 @@ def _transform_llm_settings() -> dict[str, Any]:
         saved = {
             "version": TRANSFORM_LLM_SETTINGS_VERSION,
             "provider": base["provider"], "endpoint": base["endpoint"], "model": base["model"],
-            "temperature": 0.25, "top_p": 0.9, "top_k": None,
+            "temperature": 1.0, "top_p": 0.9, "top_k": None,
             "timeout": 90, "max_tokens": 8096, "send_temperature": True,
             "retry_count": 2, "thinking_enabled": False, "thinking_budget": 0,
             "reasoning_effort": "",
@@ -1969,7 +2037,7 @@ def _transform_llm_settings() -> dict[str, Any]:
         "provider": provider,
         "endpoint": str(saved.get("endpoint") or profile["default_endpoint"]),
         "model": str(saved.get("model") or ""),
-        "temperature": bounded("temperature", 0.25, 0.0, 2.0, float),
+        "temperature": bounded("temperature", 1.0, 0.0, 2.0, float),
         "top_p": sampling.get("top_p"), "top_k": sampling.get("top_k"),
         "timeout": bounded("timeout", 90, 5, 600, int),
         "max_tokens": bounded("max_tokens", 8096, 0, 262144, int),
@@ -1994,7 +2062,7 @@ def _save_transform_llm_settings(
         endpoint = validate_endpoint(endpoint)
         model = str(model or "").strip()
         if not model:
-            raise ValueError("转换 LLM model ID 不能为空")
+            raise ValueError("请填写处理模型 ID")
         sampling = normalize_sampling(top_p, top_k)
         values = {
             "version": TRANSFORM_LLM_SETTINGS_VERSION,
@@ -2010,14 +2078,14 @@ def _save_transform_llm_settings(
             "top_p": sampling.get("top_p"), "top_k": sampling.get("top_k"),
         }
     except (TypeError, ValueError) as error:
-        return f"转换 LLM 配置保存失败：{_safe_error(error)}"
+        return f"处理配置保存失败：{_safe_error(error)}"
     DB.set_setting(TRANSFORM_LLM_SETTINGS_KEY, values)
     key_saved = CREDENTIALS.save(provider, endpoint, api_key)
-    message = f"转换 LLM 配置已保存：{provider} / {model}。"
+    message = f"处理配置已保存：{provider} / {model}。"
     if key_saved or CREDENTIALS.has_matching(provider, endpoint):
-        message += " API Key 已按转换服务地址独立保存。"
+        message += " 处理服务密钥已保存。"
     elif get_provider_profile(provider).get("requires_api_key"):
-        message += " 尚未保存 API Key，调用转换功能时必须填写。"
+        message += " 请填写处理服务的 API Key。"
     return message
 
 
@@ -2067,7 +2135,7 @@ def _test_transform_connection(
         send_temperature, retry_count, thinking_enabled, thinking_budget,
         reasoning_effort, top_p, top_k,
     )
-    return result.replace("连接成功", "转换连接成功", 1)
+    return result.replace("连接成功", "处理连接成功", 1)
 
 
 def _discover_transform_models(provider, endpoint, api_key, timeout):
@@ -2079,10 +2147,10 @@ def _discover_transform_models(provider, endpoint, api_key, timeout):
             max(5, min(int(timeout or 30), 120)),
         )
         selected = settings["model"] if settings["model"] in models else (models[0] if models else "")
-        return gr.update(choices=models, value=selected), f"已发现 {len(models)} 个转换模型。"
+        return gr.update(choices=models, value=selected), f"已获取 {len(models)} 个处理模型。"
     except Exception as error:
         current = str(_transform_llm_settings().get("model") or "").strip()
-        return gr.update(choices=[current] if current else [], value=current), f"转换模型发现失败：{_safe_error(error)}"
+        return gr.update(choices=[current] if current else [], value=current), f"处理模型获取失败：{_safe_error(error)}"
 
 
 def _save_processed_cache_inference_settings(
@@ -2095,17 +2163,17 @@ def _save_processed_cache_inference_settings(
         temperature, timeout, max_tokens, send_temperature, retry_count,
         thinking_enabled, thinking_budget, reasoning_effort, top_p, top_k,
     )
-    if result.startswith("转换 LLM 配置已保存"):
-        return "转换 / 扩写 / 润色 LLM 参数已保存；缓存 Prompt 处理继续复用该配置。"
+    if result.startswith("处理配置已保存"):
+        return "处理参数已保存，同步用于转换、扩展、润色和缓存处理。"
     return result
 
 
 def _credential_status(provider: str, endpoint: str) -> str:
     if CREDENTIALS.has_matching(provider, endpoint):
-        return "已找到该 Provider 与 URL 对应的服务端 API Key。"
+        return "当前服务密钥已保存，API Key 可留空。"
     if get_provider_profile(provider).get("requires_api_key"):
-        return "该 Provider 需要 API Key；保存后输入框可留空。"
-    return "该 Provider 默认不要求 API Key；如代理服务要求认证仍可填写。"
+        return "请填写 API Key，保存后可留空。"
+    return "API Key 可选，代理需认证时填写。"
 
 
 def _supports_top_k(provider):
@@ -2222,8 +2290,10 @@ def _select_cache_row_from_view(page, query, min_score, output_mode, base_model,
         page_number = max(1, int(page or 1))
     except (TypeError, ValueError, OverflowError):
         page_number = 1
-    records = _cache_records(query, min_score, output_mode, base_model)
-    visible = records[(page_number - 1) * CACHE_PAGE_SIZE:page_number * CACHE_PAGE_SIZE]
+    visible = _cache_records(
+        query, min_score, output_mode, base_model,
+        limit=CACHE_PAGE_SIZE, offset=(page_number - 1) * CACHE_PAGE_SIZE,
+    )
     index = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
     try:
         record_id = str(visible[int(index)]["id"])
@@ -2276,7 +2346,7 @@ def _delete_records(ids, query="", min_score=0, output_mode="全部", base_model
     except ValueError:
         return "选择中包含无效记录 ID", gr.update(), gr.update()
     table, choices = _filtered_cache_updates(query, min_score, output_mode, base_model)
-    return f"已删除 {count} 条记录，并创建自动备份。可使用撤销按钮恢复。", table, choices
+    return f"已删除 {count} 条并备份，可点击“撤销删除”恢复。", table, choices
 
 
 def _preview_selected(ids):
@@ -2392,13 +2462,13 @@ def _preview_ranbooru_link(
             record["prompt"],
         ] for index, record in enumerate(result["records"][:200], start=1)]
         message = (
-            f"Ranbooru 缓存预览：源记录 {result['loaded_sources']}/{result['total_sources']}，"
-            f"可同步 Prompt {result['mapped_records']}，有效自然语言 {result['natural_available']}。"
+            f"已读取 {result['loaded_sources']}/{result['total_sources']} 条源记录 · "
+            f"可导入 Prompt {result['mapped_records']} 条 · 有效自然语言 {result['natural_available']} 条。"
         )
         if result["stale_natural"]:
-            message += f" 已跳过源 Tag 已变化的自然语言缓存 {result['stale_natural']} 条。"
+            message += f" 已跳过 {result['stale_natural']} 条源标签变更的自然语言缓存。"
         if result["truncated"]:
-            message += " 当前受“最多读取源记录”限制，仅预览和同步前一部分。"
+            message += " 已达读取上限，仅预览和导入已读取记录。"
         if len(result["records"]) > 200:
             message += " 表格仅显示前 200 条。"
         return gr.update(value=rows), message
@@ -2425,70 +2495,16 @@ def _sync_ranbooru_link(
             "ranbooru", result["invalid_source_refs"],
             "Ranbooru 自然语言缓存已失效：源 Tag 已变化，需要重新转换；相关缓存已重置为未评分",
         )
-        table, choices = _filtered_cache_updates(query, min_score, filter_output_mode, filter_base_model)
+        cache_view = _cache_page_update(query, min_score, filter_output_mode, filter_base_model)
         message = (
-            f"Ranbooru 同步完成：新增 {stats['inserted']}，源内容更新 {stats['updated']}，"
-            f"未变化 {stats['unchanged']}，失效评分 {invalidated}。新记录和发生变化的记录均为未评分，"
-            "可在缓存库筛选并编辑。"
+            f"导入完成 · 新增 {stats['inserted']} · 更新 {stats['updated']} · "
+            f"已有 {stats['unchanged']} · 评分失效 {invalidated}。新增和更新记录的评分已重置。"
         )
         if result["stale_natural"]:
             message += f" 跳过失效自然语言缓存 {result['stale_natural']} 条。"
-        return message, table, choices
+        return message, *cache_view
     except Exception as error:
-        return f"Ranbooru 同步失败：{_safe_error(error)}", gr.update(), gr.update()
-
-
-def _load_ranbooru_to_png_batch(
-    database_path, content_mode, rating_filter, min_source_score, source_limit,
-    tag_output_mode, tag_base_model, natural_output_mode, natural_base_model,
-):
-    """Build a shared batch from the selected Ranbooru cache slice.
-
-    This keeps source metadata and lets the existing batch controls apply the
-    selected model-aware Convert, Expand, or Polish operation to every row.
-    """
-    try:
-        _save_ranbooru_link_settings(
-            database_path, content_mode, rating_filter, min_source_score, source_limit,
-            tag_output_mode, tag_base_model, natural_output_mode, natural_base_model,
-        )
-        result = _ranbooru_load(
-            database_path, content_mode, rating_filter, min_source_score, source_limit,
-            tag_output_mode, tag_base_model, natural_output_mode, natural_base_model,
-        )
-        records = []
-        for index, item in enumerate(result["records"], start=1):
-            prompt_text = str(item.get("prompt") or "").strip()
-            if not prompt_text:
-                continue
-            variant = str(item.get("_ranbooru_variant") or "tags").strip().lower()
-            prompt = {"positive": prompt_text}
-            if variant == "natural":
-                prompt["natural"] = prompt_text
-            source_id = str(item.get("_ranbooru_id") or index)
-            source_ref = str(item.get("source_ref") or f"ranbooru:{source_id}:{variant}")
-            records.append({
-                "record_id": f"ranbooru-{source_id}-{variant}",
-                "source_identity": source_ref,
-                "index": index,
-                "image": {"filename": f"ranbooru-{source_id}.png"},
-                "prompt": prompt,
-                "booru": {"score": item.get("_ranbooru_score", 0), "rating": item.get("_ranbooru_rating", "")},
-                "status": "源 Tag" if variant == "tags" else "源自然语言",
-            })
-        if not records:
-            return _png_batch_json({"schema_version": PNG_BATCH_SCHEMA, "producer": {"name": "Ranbooru"}, "records": []}), "Ranbooru 缓存没有可处理的 Prompt。"
-        payload = _normalize_png_batch_payload({
-            "schema_version": PNG_BATCH_SCHEMA,
-            "producer": {"name": "Ranbooru"},
-            "records": records,
-        })
-        message = f"已载入 Ranbooru 缓存 {len(records)} 条到 LLM 批处理；请选择转换、扩写或润色并开始处理。"
-        if result.get("truncated"):
-            message += " 当前数量受读取上限限制。"
-        return _png_batch_json(payload), message
-    except Exception as error:
-        return gr.update(), f"Ranbooru 批处理载入失败：{_safe_error(error)}"
+        return f"Ranbooru 同步失败：{_safe_error(error)}", gr.update(), gr.update(), gr.update(), gr.update()
 
 
 def _cancel_batch_generation(task_id=""):
@@ -2497,10 +2513,10 @@ def _cancel_batch_generation(task_id=""):
         if studio_event is not None:
             studio_event.set()
         if not task_id or (str(task_id) != _BATCH_ACTIVE_TASK_ID and studio_event is None):
-            return "当前会话没有正在运行的批量任务，未发送取消请求。"
+            return "当前没有运行中的批量任务。"
         if str(task_id) == _BATCH_ACTIVE_TASK_ID:
             _BATCH_CANCEL.set()
-    return "已请求取消。当前 HTTP 请求返回后会停止，并保存已完成结果。"
+    return "已请求停止，当前请求返回后结束，已完成结果保留。"
 
 
 def _parse_batch_sources(source_text: str) -> tuple[list[str], dict[str, int]]:
@@ -2635,33 +2651,6 @@ def _build_inspiration_sources(
     return sources, {"ignored": 0, "duplicates": 0, "generated": len(sources), **dedupe_stats}
 
 
-def _preview_batch_sources(source_text, skip_existing, preset, base_model, generation_count=8, topic_pool="", base_prompt="", lock_known=True, sample_static=False, shared_request=""):
-    sources, stats = _build_inspiration_sources(source_text, generation_count, topic_pool, base_prompt, lock_known, sample_static, shared_request)
-    cached_sources = DB.existing_source_prompts(sources, preset, base_model) if skip_existing else set()
-    cached = sum(1 for source in sources if source in cached_sources)
-    rows = []
-    for index, source in enumerate(sources[:200], start=1):
-        state = "将跳过：已有缓存" if source in cached_sources else "等待生成"
-        rows.append([index, source, "", state])
-    message = (
-        f"队列共 {len(sources)} 条；重复输入 {stats['duplicates']} 条（均保留为独立任务）；空行或注释 {stats['ignored']} 条；"
-        f"按当前规则将跳过已有缓存 {cached} 条。"
-    )
-    if stats.get("generated"):
-        message += f" 已按随机题材生成 {stats['generated']} 条内部创作要求。"
-    if stats.get("content_duplicates"):
-        message += (
-            f" 其中 {stats['content_duplicates']} 条输入与前面几乎描述同一画面（内容相似度阈值 "
-            f"{float(stats.get('content_threshold', 0.55)):.2f}），这些输入本身不会带来新画面，"
-            "可在「提示词 → 批量多样性」启用“折叠重复输入”。"
-        )
-    if len(sources) > 200:
-        message += " 预览仅显示前 200 条。"
-    if _normalize_generation_count(generation_count) == 0:
-        message = "无限生成；以下仅预览首轮，点击停止结束。 " + message
-    return gr.update(value=rows), message
-
-
 def _batch_issue_key(item: dict[str, Any]) -> str:
     return str(item.get("key") or f"{item.get('index', '')}:{item.get('source', '')}")
 
@@ -2790,7 +2779,7 @@ def _batch_generate(
 
     try:
         if continuous and all(source in cached_sources for source in sources):
-            yield _batch_output("无限生成已停止：全部输入已存在缓存，请关闭跳过已有缓存或修改输入。", gr.update(), gr.update(), [])
+            yield _batch_output("无限生成已停止，全部输入已缓存。修改要求或关闭“跳过已缓存的要求”后重试。", gr.update(), gr.update(), [])
             return
         for index, source in enumerate(source_iterator(), start=1):
             if continuous:
@@ -2898,10 +2887,9 @@ def _batch_generate(
                     return
             if pending or continuous or index == len(sources):
                 flush_pending()
-                table, choices = cache_updates()
                 yield _batch_output(
                     f"进度 {index}/{total_label}：LLM 请求 {request_count}，新增 {inserted}，重复 {duplicates}，评分更新 {score_updates}，跳过 {skipped}，失败 {failed}" + (f"；最近状态：{last_status}" if last_status and not generated else ""),
-                    table, choices, issues, result_rows=result_rows,
+                    gr.update(), gr.update(), issues, result_rows=result_rows,
                 )
                 if continuous and not generated:
                     _BATCH_CANCEL.wait(0.5)
@@ -2954,21 +2942,26 @@ def _studio_continuous_result_stream(generator, destination, generation_settings
                 return
             last_submitted = int(row[0])
             batch_id = snapshot["batch_id"]
+            queue_view = (snapshot["status"], _server_queue_html(snapshot))
+            yield (*item, last_prompt, batch_id, *queue_view)
             while True:
-                yield (*item, last_prompt, batch_id, snapshot["status"], _server_queue_html(snapshot))
                 if cancel_event.is_set():
                     status, log = _server_queue_cancel_ui(batch_id)
-                    yield (f"无限生成已取消。{item[0]}", *item[1:], last_prompt, batch_id, status, log)
+                    yield (f"无限生成已取消。{item[0]}", *(gr.update() for _ in range(8)), status, log)
                     return
                 counts = snapshot["counts"]
                 if counts.get("error") or counts.get("cancelled") or not counts:
                     yield (f"无限生成已暂停：本轮生图未完成，Prompt 已缓存。{item[0]}",
-                           *item[1:], last_prompt, batch_id, snapshot["status"], _server_queue_html(snapshot))
+                           *(gr.update() for _ in range(8)), snapshot["status"], _server_queue_html(snapshot))
                     return
                 if not counts.get("pending") and not counts.get("running"):
                     break
-                if not cancel_event.wait(0.5):
+                if not cancel_event.wait(1.0):
                     snapshot = _server_queue_snapshot(batch_id)
+                    next_view = (snapshot["status"], _server_queue_html(snapshot))
+                    if next_view != queue_view:
+                        queue_view = next_view
+                        yield (*(gr.update() for _ in range(9)), *queue_view)
 
 
 def _studio_result_stream(generator, destination, generation_settings, cancel_event, continuous=False):
@@ -3009,7 +3002,10 @@ def _studio_run(generator, destination, generation_settings, task_id, continuous
             raise ValueError("当前面板已有生成任务")
         _STUDIO_CANCEL_EVENTS[key] = event
     try:
-        yield from _studio_result_stream(generator, destination, generation_settings, event, continuous)
+        for item in _studio_result_stream(generator, destination, generation_settings, event, continuous):
+            # The result stream consumes prompt history on the server. Its hidden
+            # Dataframe has no readers and must not receive the full history.
+            yield (*item[:6], gr.update(), *item[7:])
     finally:
         generator.close()
         with _BATCH_CONTROL_LOCK:
@@ -3145,7 +3141,7 @@ def _refresh_wildcard_view():
     categories = DB.wildcard_categories()
     matches = DB.wildcard_matches("")
     return (
-        "静态词库已自动索引并加载。修改文件后点击“索引静态词库”更新。",
+        "词库已自动索引，修改文件后点击“更新索引”。",
         gr.update(choices=matches, value=[]),
         gr.update(choices=["全部"] + categories, value="全部"),
     )
@@ -3160,10 +3156,10 @@ def _apply_wildcard_selection(current_prompt, selected):
         if term and term not in terms:
             terms.append(term)
     if not terms:
-        return current_prompt, "未选择词条，固定 Prompt 未改变。"
+        return current_prompt, "请先选择词条。"
     addition = ", ".join(terms)
     updated = f"{current}, {addition}" if current.strip() else addition
-    return updated, f"已追加 {len(terms)} 个静态词条到固定 Prompt。"
+    return updated, f"已追加 {len(terms)} 个词条到固定 Prompt。"
 
 
 def _save_llm_settings(
@@ -3236,20 +3232,20 @@ def _save_llm_settings(
     fallback_key_available = bool(fallback_provider) and (
         fallback_key_saved or CREDENTIALS.has_matching(fallback_provider, fallback_endpoint)
     )
-    message = f"{provider} 设置已保存。模型 ID：{model}。URL、模型 ID 和生成参数下次会自动恢复。"
+    message = f"生成配置已保存 · {provider} / {model}，下次自动恢复。"
     if key_available:
-        message += " API Key 已按 Provider 与 URL 保存在服务端，下次可留空。"
+        message += " 当前服务密钥已保存，下次可留空。"
     elif get_provider_profile(provider).get("requires_api_key"):
-        message += " 尚未保存 API Key，调用前必须填写。"
+        message += " 请填写 API Key 后调用。"
     else:
         message += " 当前未保存 API Key。"
     if weights_path:
-        message += " 已登记本地模型权重路径；实际加载由本地 LLM 服务负责。"
+        message += " 权重路径已保存，由本地 LLM 服务加载。"
     if fallback_model:
         fallback_label = fallback_model if fallback_provider == provider else f"{fallback_provider} / {fallback_model}"
         message += f" 主模型失败时回退到 {fallback_label}。"
         if fallback_key_available:
-            message += " 备用 API Key 已按其服务商与 URL 独立保存。"
+            message += " 备用服务密钥已保存。"
         elif get_provider_profile(fallback_provider).get("requires_api_key"):
             message += " 备用服务尚未保存 API Key。"
     return (
@@ -3304,10 +3300,10 @@ def _discover_models(provider, endpoint, api_key, timeout):
         resolved_key = CREDENTIALS.resolve(api_key, _canonical_provider(provider), endpoint)
         models = discover_provider_models(_canonical_provider(provider), endpoint, resolved_key, max(5, min(int(timeout or 30), 120)))
         selected = settings.get("model") if settings.get("model") in models else (models[0] if models else "")
-        return gr.update(choices=models, value=selected), f"已发现 {len(models)} 个模型，可直接选择或手动输入模型 ID。"
+        return gr.update(choices=models, value=selected), f"已获取 {len(models)} 个模型，也可手动填写 ID。"
     except Exception as error:
         current = str(_connection_settings(provider).get("model") or "").strip()
-        return gr.update(choices=[current] if current else [], value=current), f"模型发现失败：{_safe_error(error)}；仍可手动填写模型 ID。"
+        return gr.update(choices=[current] if current else [], value=current), f"获取模型失败，{_safe_error(error)}。可手动填写模型 ID。"
 
 
 def _discover_fallback_model(provider, endpoint, api_key, timeout):
@@ -3316,10 +3312,10 @@ def _discover_fallback_model(provider, endpoint, api_key, timeout):
         resolved_key = CREDENTIALS.resolve(api_key, _canonical_provider(provider), endpoint)
         models = discover_provider_models(_canonical_provider(provider), endpoint, resolved_key, max(5, min(int(timeout or 30), 120)))
         selected = settings.get("fallback_model") if settings.get("fallback_model") in models else (models[0] if models else "")
-        return gr.update(value=selected), f"已发现 {len(models)} 个备用模型。"
+        return gr.update(value=selected), f"已获取 {len(models)} 个备用模型。"
     except Exception as error:
         current = str(_connection_settings(provider).get("fallback_model") or "").strip()
-        return gr.update(value=current), f"备用模型发现失败：{_safe_error(error)}；仍可手动填写。"
+        return gr.update(value=current), f"获取备用模型失败，{_safe_error(error)}。可手动填写 ID。"
 
 
 def _clear_llm_credentials(provider, endpoint):
@@ -3327,7 +3323,7 @@ def _clear_llm_credentials(provider, endpoint):
         cleared = CREDENTIALS.clear(_canonical_provider(provider), validate_endpoint(endpoint))
     except ValueError as error:
         return f"清除失败：{_safe_error(error)}"
-    return "已清除当前 Provider 与 URL 对应的 API Key。" if cleared else "当前连接没有已保存的 API Key。"
+    return "当前服务密钥已清除。" if cleared else "当前服务尚未保存密钥。"
 
 
 _LORA_TOKEN_RE = re.compile(r"<lora:[^>]+>", re.IGNORECASE)
@@ -3475,18 +3471,17 @@ def _system_prompt_profiles():
     return stored if isinstance(stored, dict) else {}
 
 
-def _stored_system_prompt_profile(preset, base_model):
+def _stored_system_prompt_profile(preset, base_model, profiles=None):
     """Read the supplement saved for the selected model preset."""
-    profiles = _system_prompt_profiles()
+    if profiles is None:
+        profiles = _system_prompt_profiles()
     key = _system_prompt_profile_key(preset, base_model)
-    candidates = [key]
+    if key in profiles:
+        return str(profiles[key] or "").strip()
     for stored_key in sorted(profiles):
         parts = stored_key.split("\x1f")
         if len(parts) == 2 and _system_prompt_profile_key(*parts) == key:
-            candidates.append(stored_key)
-    for candidate in candidates:
-        if candidate in profiles:
-            return str(profiles[candidate] or "").strip()
+            return str(profiles[stored_key] or "").strip()
     return ""
 
 
@@ -3503,7 +3498,7 @@ def _load_system_prompt_profile(preset, base_model):
 def _save_system_prompt_profile(preset, base_model, text):
     value = str(text or "").strip()
     if len(value) > 100000:
-        return gr.update(), "补充要求不能超过 100000 个字符。"
+        return gr.update(), "System Prompt 最多 100000 字符。"
     profiles = _system_prompt_profiles()
     key = _system_prompt_profile_key(preset, base_model)
     for stored_key in list(profiles):
@@ -3515,7 +3510,7 @@ def _save_system_prompt_profile(preset, base_model, text):
     DB.set_setting(_SYSTEM_PROMPT_PROFILES_SETTING, profiles)
     _save_workflow_values({"preset": _canonical_preset(preset),
                            "base_model": _canonical_base_model(base_model), "system_override": value})
-    return value, "已保存当前模型预设的补充要求。" if value else "已清空当前预设的补充要求。"
+    return value, "已保存。" if value else "已清空。"
 
 
 def _reset_system_prompt_profile(preset, base_model):
@@ -3523,23 +3518,57 @@ def _reset_system_prompt_profile(preset, base_model):
     return override, "", status
 
 
-def _prompt_profile_change(selection):
+def _system_prompt_profile_snapshot(values=None):
+    """Load profiles on page load and explicit saves, outside selection events."""
+    if values is None:
+        values = _workflow_settings()
+    profiles = _system_prompt_profiles()
+    snapshot = {
+        selection: _stored_system_prompt_profile(preset, model, profiles)
+        for selection, (preset, model) in MODEL_PRESET_SELECTIONS.items()
+    }
+    selected = _model_preset_value(values["preset"], values["base_model"])
+    snapshot[selected] = str(values["system_override"] or "").strip()
+    return snapshot
+
+
+def _prompt_profile_change(selection, profiles=None):
     preset, model = _model_preset_components(selection)
-    override, editor = _load_system_prompt_profile(preset, model)
     selected = _model_preset_value(preset, model)
+    if profiles is None:
+        override, editor = _load_system_prompt_profile(preset, model)
+    else:
+        override = editor = profiles.get(selected, "")
     return preset, model, override, editor, override, editor, selected
+
+
+def _prompt_profile_select(generation_selection, prompt_selection, profiles, event: gr.EventData):
+    target_id = getattr(event.target, "elem_id", None)
+    if target_id == "llm_prompt_studio_model_preset":
+        selection = generation_selection
+    elif target_id == "llm_prompt_studio_prompt_model_preset":
+        selection = prompt_selection
+    else:
+        # Page initialization shares the selection event so a slow load cannot
+        # finish after a later selection and overwrite its profile.
+        workflow = _workflow_settings()
+        profiles = _system_prompt_profile_snapshot(workflow)
+        selection = _model_preset_value(workflow["preset"], workflow["base_model"])
+    values = _prompt_profile_change(selection, profiles)
+    rule_key = f"model.{values[0]}"
+    return (*values, values[-1], profiles, rule_key, _prompt_rule_editor(rule_key))
 
 
 def _prompt_profile_save(selection, text):
     preset, model = _model_preset_components(selection)
     override, status = _save_system_prompt_profile(preset, model, text)
-    return override, status, text, override, text
+    return override, status, text, override, text, _system_prompt_profile_snapshot()
 
 
 def _prompt_profile_reset(selection):
     preset, model = _model_preset_components(selection)
     override, editor, status = _reset_system_prompt_profile(preset, model)
-    return override, editor, status, override, editor
+    return override, editor, status, override, editor, _system_prompt_profile_snapshot()
 
 
 # Count and group tags describe how many subjects the picture has, so offering them
@@ -3752,10 +3781,8 @@ def _generate(
         # already embedded in the batch source when the user enabled them.
         static_tags = []
         if exclusion_terms:
-            effective_batch_directive += (
-                "\nOptional coverage context already used in this batch: "
-                + ", ".join(exclusion_terms)
-                + ". Avoid repeating these concepts only where the request allows variation."
+            effective_batch_directive += "\n" + prompt_rule(
+                "coverage.generate", _RUNTIME_PROMPTS["coverage.generate"], terms=", ".join(exclusion_terms),
             )
     else:
         # Ordinary generation is deterministic with respect to the user input.
@@ -3781,20 +3808,12 @@ def _generate(
             request_temperature = max(request_temperature, _MIN_INDEPENDENT_BATCH_TEMPERATURE)
         def build_retry_system(reason, attempt):
             if reason == "diversity":
-                retry_directive = (
-                    "DIVERSITY RETRY: the previous candidate repeated content that an earlier item of "
-                      "this batch already used. Keep the subject, identity and every explicit constraint, "
-                      "and vary only dimensions the request explicitly leaves open. "
-                      "Recipe hints and variation lenses remain optional; do not invent unrelated details or change fixed facts for variety."
-                )
+                retry_key = "retry.generate.diversity"
             elif reason == "quality":
-                retry_directive = (
-                    "QUALITY RETRY: the previous result violated the selected output contract. "
-                    + ("Return only the expansion; fixed technical tokens stay in the source prefix and must not be repeated."
-                       if inline_delta else "Return one valid payload, preserving every required technical token exactly.")
-                )
+                retry_key = "retry.inline.quality" if inline_delta else "retry.generate.quality"
             else:
-                retry_directive = "RESPONSE RETRY: the previous provider response reached its output limit without assistant text; return one concise result directly and do not spend output on analysis or reasoning."
+                retry_key = "retry.generate.response"
+            retry_directive = prompt_rule(retry_key, _RUNTIME_PROMPTS[retry_key], attempt=attempt)
             return build_system_prompt(
                 preset, base_model, safety, nsfw_injection, user_instruction, examples,
                 static_tags, system_override, effective_batch_directive, operation_instruction,
@@ -3945,10 +3964,8 @@ def _expand_or_polish(
     if directive:
         exclusion_terms = _diversity_exclusion_terms_from_outputs(previous, source)
         if exclusion_terms:
-            directive += (
-                "\nCOVERAGE SO FAR in this batch: " + ", ".join(exclusion_terms)
-                + ". Use it only as context; vary only dimensions explicitly left open by the user. "
-                  "Do not change fixed facts or add unrelated details to avoid repetition."
+            directive += "\n" + prompt_rule(
+                "coverage.process", _RUNTIME_PROMPTS["coverage.process"], terms=", ".join(exclusion_terms),
             )
         fresh = [
             str(term).strip() for term in static_tags
@@ -3960,11 +3977,7 @@ def _expand_or_polish(
                 + ", ".join(fresh[:6])
             )
     if directive:
-        instruction += (
-            " Preserve the core subject identity and all explicit user constraints. Vary only the dimensions named by the batch directive "
-            "(for example action, prop, scene, camera, or lighting); keep unlisted dimensions stable. Every item must be independently "
-            "usable as a complete prompt and must not mention the batch or previous items."
-        )
+        instruction += " " + prompt_rule("batch.process", _RUNTIME_PROMPTS["batch.process"])
     def build_transform_system(retry_instruction: str = "") -> str:
         return build_system_prompt(
             preset, base_model, safety, nsfw_injection, user_instruction, [], static_tags=static_tags,
@@ -3991,21 +4004,9 @@ def _expand_or_polish(
     runtime_connection = dict(connection_settings or _connection_settings(provider))
     try:
         def build_retry_system(reason, attempt):
-            if reason == "diversity":
-                retry_directive = (
-                    f"DIVERSITY RETRY {attempt}: the earlier candidate repeated content that "
-                    "an item of this batch already used. Vary only dimensions the request explicitly "
-                    "leaves open; preserve all fixed facts and do not add unrelated objects, settings or weather. "
-                    "Follow the required output contract and return exactly one result."
-                )
-            elif reason == "quality":
-                retry_directive = (
-                    f"QUALITY RETRY {attempt}: the previous result violated the output contract "
-                    "or dropped a fixed technical token. Return exactly one valid result and preserve each "
-                    "required technical token verbatim."
-                )
-            else:
-                retry_directive = "RESPONSE RETRY: return one concise result directly and do not spend output on analysis or reasoning."
+            retry_reason = reason if reason in {"diversity", "quality"} else "response"
+            retry_key = f"retry.process.{retry_reason}"
+            retry_directive = prompt_rule(retry_key, _RUNTIME_PROMPTS[retry_key], attempt=attempt)
             return build_transform_system(retry_directive)
 
         quality_checker = globals().get("_prompt_quality_score")
@@ -4033,7 +4034,7 @@ def _expand_or_polish(
         note = ""
         if diversity_retries_used:
             note += f"（内容重复，已重试 {diversity_retries_used} 次）"
-        return result, "LLM 提示词处理完成" + note
+        return result, "处理完成" + note
     except Exception as error:
         return "", f"处理失败：{_safe_error(error)}"
 
@@ -4205,6 +4206,26 @@ def _png_batch_export_payload(records, producer="LLM Prompt Studio"):
     return _normalize_png_batch_payload({"schema_version": PNG_BATCH_SCHEMA, "producer": {"name": producer}, "records": records})
 
 
+def _import_plugin_prompts(payload, query="", min_score=0, output_mode="全部", base_model="全部"):
+    try:
+        data = _normalize_png_batch_payload(payload)
+        producer = data["producer"]["name"]
+        records = [{
+            "prompt": record["prompt"]["positive"],
+            "source_kind": "plugin_import",
+            "source_ref": f"{producer}:{record['record_id']}",
+            "tags": record["image"]["filename"],
+        } for record in data["records"]]
+        if not records:
+            return "没有可导入的 Prompt。", gr.update(), gr.update()
+        stats = DB.sync_external_prompts(records)
+        table, choices = _filtered_cache_updates(query, min_score, output_mode, base_model)
+        message = f"导入完成 · 新增 {stats['inserted']} · 更新 {stats['updated']} · 已有 {stats['unchanged']}"
+        return message, table, choices
+    except Exception as error:
+        return f"导入失败：{html.escape(_safe_error(error))}", gr.update(), gr.update()
+
+
 def _png_batch_process_records(records, action, transform):
     results = []
     for record in records:
@@ -4350,7 +4371,7 @@ def _png_batch_move(payload, selection, offset):
 def _cancel_png_batch(cancel_id=""):
     _key, event = _png_batch_cancel_event(cancel_id)
     event.set()
-    return "已请求取消；当前 LLM 请求返回后停止，已完成结果会保留。"
+    return "已请求停止，当前 LLM 请求返回后结束，已完成结果保留。"
 
 
 def _inline_json_batch_run(payload, action, preset, base_model, variation_mode="independent", cancel_id=""):
@@ -4379,7 +4400,7 @@ def _inline_json_batch_run(payload, action, preset, base_model, variation_mode="
 
 def _cancel_auto_loop_generation():
     _AUTO_LOOP_CANCEL.set()
-    return "已请求取消当前 LLM 请求；已返回的结果不会写入队列。"
+    return "已取消当前 LLM 请求，结果跳过入队。"
 
 
 def _prune_inline_cancelled_requests(now: float) -> None:
@@ -4425,7 +4446,7 @@ def _cancel_inline_generation(slot, request_id=""):
             _INLINE_CANCELLED_REQUESTS[key] = time.monotonic()
             _INLINE_REQUEST_EVENTS.setdefault(key, threading.Event()).set()
         _INLINE_CANCEL_EVENTS[normalized_slot].set()
-    return "已请求停止；LLM 等待已中断，迟到响应不会写入 Prompt。"
+    return "已停止等待 LLM，后续响应跳过写入。"
 
 
 def _png_batch_connection_snapshot(
@@ -4569,8 +4590,8 @@ def _png_batch_run(
         cancelled = sum(1 for record in records if record.get("status") == "已取消")
         choices, values = _png_batch_selection_choices(result)
         yield _png_batch_json(result), _png_batch_table(result), selected, current, (
-            f"批处理结束：目标 {preset} / {base_model}；完成 {completed}，相同 Prompt 复用 {reused}，"
-            f"已有结果跳过 {skipped_existing}（同目标），失败 {failed}，取消 {cancelled}。"
+            f"批次结束 · {preset} / {base_model} · 完成 {completed} · 相同 Prompt 复用 {reused} · "
+            f"同目标已有结果跳过 {skipped_existing} · 失败 {failed} · 取消 {cancelled}。"
         ), gr.update(choices=choices, value=values)
     finally:
         with _PNG_BATCH_CANCEL_LOCK:
@@ -5038,9 +5059,9 @@ def _save_custom_template(name, content, preserve_fixed_prompt=True,
     name = str(name or "").strip()
     content = str(content or "").strip()
     if not name or len(name) > 64 or any(ord(char) < 32 for char in name):
-        return ("模板名称不能为空且不能超过 64 个字符。", *(_template_dropdown_update() for _ in range(1 + len(_INLINE_TEMPLATE_COMPONENTS))))
+        return ("请填写模板名称，最多 64 字符。", *(_template_dropdown_update() for _ in range(1 + len(_INLINE_TEMPLATE_COMPONENTS))))
     if not content or len(content) > 12000:
-        return ("模板内容不能为空且不能超过 12000 个字符。", *(_template_dropdown_update() for _ in range(1 + len(_INLINE_TEMPLATE_COMPONENTS))))
+        return ("请填写模板内容，最多 12000 字符。", *(_template_dropdown_update() for _ in range(1 + len(_INLINE_TEMPLATE_COMPONENTS))))
     dimensions = _template_record({"variation_dimensions": variation_dimensions})["variation_dimensions"]
     if name in {"general", "kemonimimi"}:
         builtins = _builtin_templates()
@@ -5056,7 +5077,7 @@ def _save_custom_template(name, content, preserve_fixed_prompt=True,
         DB.set_setting(BUILTIN_TEMPLATES_SETTING, builtins)
         return (f"内置模板“{name}”已保存。", *(_template_dropdown_update(value=name) for _ in range(1 + len(_INLINE_TEMPLATE_COMPONENTS))))
     if name.startswith("custom:") or name in {label for label, _ in BUILTIN_TEMPLATE_CHOICES}:
-        return ("该名称保留给内置模板，请换一个名称。", *(_template_dropdown_update() for _ in range(1 + len(_INLINE_TEMPLATE_COMPONENTS))))
+        return ("名称与内置模板重复，请更名。", *(_template_dropdown_update() for _ in range(1 + len(_INLINE_TEMPLATE_COMPONENTS))))
     templates = _custom_templates()
     # Store a structured record so future editor fields can evolve without
     # breaking existing text-only templates or callers.
@@ -5116,19 +5137,19 @@ def _load_custom_template_editor(template_name):
 def _create_template_editor(prefix, choice):
     initial = _load_custom_template_editor(_default_template_choice())
     with gr.Accordion("编辑模板", open=False, elem_classes=["lps-template-editor"]):
-        name = gr.Textbox(label="模板标识", value=initial[0], max_lines=1, placeholder="内置模板不可改名；自定义模板填写名称", elem_id=f"{prefix}_template_name")
+        name = gr.Textbox(label="名称", value=initial[0], max_lines=1, placeholder="自定义模板名称，内置名称固定", elem_id=f"{prefix}_template_name")
         content = gr.Textbox(label="模板内容", value=initial[1], lines=3, max_lines=12, elem_id=f"{prefix}_template_content")
-        preserve = gr.Checkbox(label="固定 Prompt 完全保留", value=initial[2])
+        preserve = gr.Checkbox(label="保留固定 Prompt", value=initial[2])
         dimensions = gr.Textbox(label="变化维度（逗号分隔）", value=initial[3], lines=2, elem_id=f"{prefix}_template_variation_dimensions")
-        style = gr.Textbox(label="风格规则（可选）", value=initial[4], lines=2)
-        forbidden = gr.Textbox(label="禁止内容（可选）", value=initial[5], lines=2)
+        style = gr.Textbox(label="风格规则", value=initial[4], lines=2)
+        forbidden = gr.Textbox(label="禁止内容", value=initial[5], lines=2)
         with gr.Row():
             conflict = gr.Dropdown(label="冲突处理", choices=[("拒绝并重试", "reject_and_retry"), ("允许", "allow")], value=initial[6])
             duplicate = gr.Dropdown(label="重复处理", choices=[("跳过并继续", "skip_and_continue"), ("接受", "accept")], value=initial[7])
         with gr.Row():
-            save = gr.Button("保存模板", variant="primary", elem_id=f"{prefix}_template_save")
-            default = gr.Button("设为默认模板", elem_id=f"{prefix}_template_default")
-            delete = gr.Button("删除所选自定义模板", variant="stop", elem_id=f"{prefix}_template_delete")
+            save = gr.Button("保存", variant="primary", elem_id=f"{prefix}_template_save")
+            default = gr.Button("设为默认", elem_id=f"{prefix}_template_default")
+            delete = gr.Button("删除自定义模板", variant="stop", elem_id=f"{prefix}_template_delete")
         status = gr.Markdown(elem_id=f"{prefix}_template_status")
     return dict(choice=choice, fields=[name, content, preserve, dimensions, style, forbidden, conflict, duplicate],
                 save=save, default=default, delete=delete, status=status)
@@ -5181,48 +5202,6 @@ def _png_batch_export_file(payload):
     content = _png_batch_json(data)
     path.write_text(content, encoding="utf-8")
     return str(path)
-
-
-def _ranbooru_handoff_to_png_batch(handoff_id):
-    """Convert one Ranbooru handoff into the shared prompt_batch.v1 shape."""
-    try:
-        handoff_key = int(str(handoff_id or "").strip())
-    except (TypeError, ValueError, OverflowError) as error:
-        raise ValueError("请选择有效的 Ranbooru 交接记录") from error
-    record = DB.get_handoff(handoff_key)
-    if not record or record.get("source_kind") != "ranbooru":
-        raise ValueError("Ranbooru 交接记录不存在，或已被清理")
-    payload = record.get("payload")
-    if not isinstance(payload, dict):
-        raise ValueError("Ranbooru 交接记录的 JSON 已损坏")
-    normalized = _normalize_ranbooru_handoff(payload)
-    selected = str(normalized.get("selected_prompt") or "").strip()
-    if not selected:
-        selected = str(normalized.get("natural_prompt") or normalized.get("tags_prompt") or "").strip()
-    if not selected:
-        raise ValueError("Ranbooru 交接记录没有可用 Prompt")
-    source_identity = _handoff_source_ref(normalized)
-    record_id = f"ranbooru-{normalized['database_key']}-{normalized['ranbooru_id']}"
-    prompt = {"positive": selected}
-    natural = str(normalized.get("natural_prompt") or "").strip()
-    if natural:
-        prompt["natural"] = natural
-    return _normalize_png_batch_payload({
-        "schema_version": PNG_BATCH_SCHEMA,
-        "producer": {"name": "Ranbooru"},
-        "records": [{
-            "record_id": record_id,
-            "image": {"filename": f"{record_id}.png"},
-            "prompt": prompt,
-            "source_identity": source_identity,
-            "booru": normalized.get("booru", ""),
-            "rating": normalized.get("rating", ""),
-            "source_score": normalized.get("source_score", 0),
-            "ranbooru_id": normalized.get("ranbooru_id", ""),
-            "database_key": normalized.get("database_key", ""),
-            "post_id": normalized.get("post_id", ""),
-        }],
-    })
 
 
 def _test_connection(provider, endpoint, model, api_key, fallback_model, temperature, timeout, max_tokens, send_temperature, retry_count, thinking_enabled=False, thinking_budget=0, reasoning_effort="", top_p=None, top_k=None, fallback_provider="", fallback_endpoint="", fallback_api_key=""):
@@ -5304,7 +5283,7 @@ def _inline_generate(
         connection["temperature"], connection["timeout"], connection["max_tokens"], connection["send_temperature"],
         remove_bad, remove_terms, shuffle, spaces, max_tags,
         structured_mode, region_count, save_score, cache_result, "", "", False, cancel_event,
-        INLINE_DELTA_DIRECTIVE + "\n\n" + _independent_creative_directive(recipe=_lexicon_recipe(source=inline_source)),
+        prompt_rule("inline", INLINE_DELTA_DIRECTIVE) + "\n\n" + _independent_creative_directive(recipe=_lexicon_recipe(source=inline_source)),
         connection_settings=connection, preserve_inference_settings=True, inline_delta=True,
     )
     return generated, system, status
@@ -5373,15 +5352,19 @@ def _inline_cache_transform(source, action, preset, base_model, instruction, can
 def _inline_cache_result_rows(stage, page=1):
     items = (stage or {}).get("items", [])
     page = max(1, min(int(page or 1), max(1, (len(items) + CACHE_PAGE_SIZE - 1) // CACHE_PAGE_SIZE)))
-    return [[index + 1, item["record"]["id"], item["result"]]
-            for index, item in enumerate(items)
-            if (page - 1) * CACHE_PAGE_SIZE <= index < page * CACHE_PAGE_SIZE]
+    start = (page - 1) * CACHE_PAGE_SIZE
+    return [[start + index + 1, item["record"]["id"], item["result"]]
+            for index, item in enumerate(items[start:start + CACHE_PAGE_SIZE])]
 
 
 def _inline_cache_result_view(stage, page=1):
     rows = _inline_cache_result_rows(stage, page)
     actual_page = (rows[0][0] - 1) // CACHE_PAGE_SIZE + 1 if rows else 1
     return rows, (rows[0][1] if rows else 0), (rows[0][2] if rows else ""), actual_page
+
+
+def _inline_cache_table_update(rows):
+    return gr.update(value=[[row[0], row[1], _prompt_preview(row[2])] for row in rows], visible=bool(rows))
 
 
 def _inline_cache_stage_counts(stage):
@@ -5402,7 +5385,12 @@ def _save_inline_processed_result(stage, record, result):
     """Persist an inline transformation in the separate processed-result DB."""
     run_id = str((stage or {}).get("run_id") or "inline")
     source_id = str((record or {}).get("id") or "")
-    source_ref = f"inline_processed:{run_id}:{source_id}"
+    source_namespace = str(
+        (record or {}).get("_cache_source")
+        or (stage or {}).get("config", {}).get("source_namespace")
+        or "cache"
+    )
+    source_ref = f"inline_processed:{run_id}:{source_namespace}:{source_id}"
     result_id = RESULT_DB.save_prompt(
         str(result or "").strip(), "", (stage or {}).get("config", {}).get("preset", "Danbooru Tags"),
         (stage or {}).get("config", {}).get("resolved_model", ""), 0,
@@ -5412,16 +5400,147 @@ def _save_inline_processed_result(stage, record, result):
     return int(result_id)
 
 
-def _processed_result_records(query="", limit=None):
-    return RESULT_DB.list_prompts(str(query or ""), limit=limit, output_mode="", base_model="")
+_CACHE_PROCESS_SOURCES = {"cache", "processed_cache", "all"}
+_CACHE_PROCESS_SCOPES = {"selected", "filtered", "all"}
+_CACHE_PROCESS_ACTIONS = {"Convert", "ConvertThenPolish", "ConvertThenExpand", "Polish", "Expand"}
+
+
+def _cache_process_records(source, scope, query="", record_ids=None):
+    source = str(source or "").strip()
+    scope = str(scope or "").strip()
+    if source not in _CACHE_PROCESS_SOURCES:
+        raise ValueError(f"Unsupported cache source: {source}")
+    if scope not in _CACHE_PROCESS_SCOPES:
+        raise ValueError(f"Unsupported cache scope: {scope}")
+    selected_ids = {str(item).strip() for item in (record_ids or []) if str(item).strip()}
+    if scope == "selected" and not selected_ids:
+        raise ValueError("record_ids is required when scope is selected")
+
+    sources = ("cache", "processed_cache") if source == "all" else (source,)
+    records = []
+    for source_name in sources:
+        database = DB if source_name == "cache" else RESULT_DB
+        if scope == "selected":
+            source_records = []
+            for record_id in selected_ids:
+                if record_id.isdigit():
+                    record = database.get_prompt(int(record_id))
+                    if record is not None:
+                        source_records.append(record)
+        else:
+            source_records = database.list_prompts(
+                str(query or ""), limit=None, output_mode="", base_model="",
+            )
+        for record in source_records:
+            item = dict(record)
+            item["_cache_source"] = source_name
+            records.append(item)
+    if scope == "selected":
+        records = [record for record in records if str(record["id"]) in selected_ids]
+    return records
+
+
+def _api_cache_process(payload: dict[str, Any]):
+    payload = dict(payload or {})
+    allowed_fields = {
+        "source", "scope", "record_ids", "query", "action", "preset", "base_model", "instruction",
+    }
+    unknown_fields = sorted(set(payload) - allowed_fields)
+    if unknown_fields:
+        raise ValueError(f"Cache process request contains unsupported fields: {', '.join(unknown_fields)}")
+
+    source = str(payload.get("source") or "all").strip()
+    scope = str(payload.get("scope") or "all").strip()
+    action = _canonical_action(payload.get("action") or "ConvertThenPolish")
+    if action not in _CACHE_PROCESS_ACTIONS:
+        raise ValueError(f"Unsupported cache process action: {action}")
+    if not isinstance(payload.get("record_ids", []), list):
+        raise ValueError("record_ids must be an array")
+
+    workflow = dict(_workflow_settings())
+    preset, base_model = _resolve_preset_model(
+        payload.get("preset", workflow["preset"]),
+        payload.get("base_model", workflow["base_model"]),
+    )
+    if preset not in PRESETS:
+        raise ValueError(f"Unsupported prompt preset: {preset}")
+    if base_model and base_model not in MODEL_PRESET_GUIDANCE:
+        raise ValueError(f"Unsupported base model profile: {base_model}")
+    records = _cache_process_records(
+        source, scope, payload.get("query", ""), payload.get("record_ids"),
+    )
+    if not records:
+        raise ValueError("没有可处理的缓存记录")
+
+    canonical_preset = _canonical_preset(preset)
+    _, resolved_model = _resolve_preset_model(canonical_preset, base_model)
+    stage = {
+        "version": 2,
+        "run_id": uuid.uuid4().hex,
+        "items": [],
+        "errors": {},
+        "config": {
+            "action": action,
+            "preset": canonical_preset,
+            "base_model": _canonical_base_model(base_model),
+            "resolved_model": resolved_model,
+            "instruction": str(payload.get("instruction") or ""),
+        },
+    }
+    if not _INLINE_CACHE_PROCESS_LOCK.acquire(blocking=False):
+        raise ValueError("已有缓存处理任务正在运行")
+    try:
+        connection = dict(_transform_llm_settings())
+        supplement, _ = _load_system_prompt_profile(canonical_preset, resolved_model)
+        for record in records:
+            ident = f"{record['_cache_source']}:{record['id']}"
+            try:
+                result, status = _inline_cache_transform(
+                    str(record.get("prompt") or ""), action, canonical_preset, base_model,
+                    payload.get("instruction", ""), None,
+                    workflow_settings=workflow, connection_settings=connection,
+                    system_override=supplement,
+                )
+                if not str(result or "").strip():
+                    raise ValueError(status or "LLM 未返回结果")
+                result = str(result).strip()
+                result_id = _save_inline_processed_result(stage, record, result)
+                stage["items"].append({
+                    "source": record["_cache_source"],
+                    "source_id": int(record["id"]),
+                    "result_id": result_id,
+                    "prompt": result,
+                })
+            except Exception as error:
+                stage["errors"][ident] = _safe_error(error)
+    finally:
+        _INLINE_CACHE_PROCESS_LOCK.release()
+
+    results = stage["items"]
+    prompts = [item["prompt"] for item in results]
+    errors = [
+        {"record": key, "error": message}
+        for key, message in stage["errors"].items()
+    ]
+    return {
+        "prompt": "\n\n".join(prompts),
+        "prompts": prompts,
+        "results": results,
+        "total": len(records),
+        "processed": len(results),
+        "failed": len(errors),
+        "errors": errors,
+    }
+
+
+def _processed_result_records(query="", limit=None, offset=0):
+    return RESULT_DB.list_prompts(str(query or ""), limit=limit, offset=offset, output_mode="", base_model="")
 
 
 def _processed_result_choices(records):
     choices = []
-    for record in records[:1000]:
-        preview = " ".join(str(record.get("prompt") or "").split())
-        if len(preview) > 72:
-            preview = preview[:69] + "..."
+    for record in records[:CACHE_PAGE_SIZE]:
+        preview = _prompt_preview(record.get("prompt"), 72)
         choices.append((f"#{record['id']} · {preview}", str(record["id"])))
     return choices
 
@@ -5429,31 +5548,53 @@ def _processed_result_choices(records):
 def _processed_result_rows(records):
     return [[
         record.get("visible_position", ""), record["id"], record.get("output_mode", ""),
-        record.get("base_model", ""), " ".join(str(record.get("prompt") or "").split()),
-        record.get("source_ref", ""),
-    ] for record in records[:1000]]
+        record.get("base_model", ""), _prompt_preview(record.get("prompt")),
+        _prompt_preview(record.get("source_ref"), 80),
+    ] for record in records[:CACHE_PAGE_SIZE]]
 
 
-def _processed_result_view(query=""):
-    records = _processed_result_records(query, limit=1000)
+def _processed_result_view(query="", page=1):
     total = RESULT_DB.count_prompts(str(query or ""))
+    pages = max(1, (total + CACHE_PAGE_SIZE - 1) // CACHE_PAGE_SIZE)
+    page = max(1, min(int(page or 1), pages))
+    records = _processed_result_records(query, limit=CACHE_PAGE_SIZE, offset=(page - 1) * CACHE_PAGE_SIZE)
     return (
         gr.update(value=_processed_result_rows(records)),
         gr.update(choices=_processed_result_choices(records), value=[]),
-        f"处理结果 {total} 条" + (" · 显示前 1000 条，请筛选查看其余结果" if total > 1000 else ""),
+        f"处理结果 {total} 条 · 第 {page}/{pages} 页 · 每页 {CACHE_PAGE_SIZE} 条",
+        page,
+        "",
     )
 
 
-def _processed_result_manage(action, operation, find, value, selected_ids, query="", scope="selected"):
+def _processed_result_preview(selected_ids):
+    selected = _selected_values(selected_ids)
+    if not selected:
+        return ""
+    try:
+        record = RESULT_DB.get_prompt(int(selected[-1]))
+    except (TypeError, ValueError):
+        record = None
+    return (record or {}).get("prompt", "")
+
+
+def _select_processed_result(rows, evt: gr.SelectData):
+    index = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
+    ident = _table_row_id(rows, int(index))
+    selected = [ident] if ident else []
+    return gr.update(value=selected), _processed_result_preview(selected)
+
+
+def _processed_result_manage(action, operation, find, value, selected_ids, query="", scope="selected", page=1):
     """Single bulk-management entry point for processed-result edits/deletes."""
     records = _processed_result_records(query)
     selected = {str(item) for item in _selected_values(selected_ids)}
     if scope != "filtered":
         if not selected:
-            return gr.update(), gr.update(), "请先选择处理结果。"
+            return gr.update(), gr.update(), "请先选择处理结果。", gr.update(), gr.update()
         records = [record for record in records if str(record["id"]) in selected]
     if not records:
-        return gr.update(), gr.update(), "当前范围没有处理结果。"
+        return gr.update(), gr.update(), "当前范围没有处理结果。", gr.update(), gr.update()
     action = str(action or "edit").strip().casefold()
     try:
         if action == "delete":
@@ -5466,10 +5607,10 @@ def _processed_result_manage(action, operation, find, value, selected_ids, query
             )
             message = f"已批量修改 {changed} 条处理结果。"
     except (TypeError, ValueError) as error:
-        return gr.update(), gr.update(), f"处理结果批量管理失败：{_safe_error(error)}"
-    refreshed = _processed_result_view(query)
+        return gr.update(), gr.update(), f"处理结果批量管理失败：{_safe_error(error)}", gr.update(), gr.update()
+    refreshed = _processed_result_view(query, page)
     return (
-        refreshed[0], refreshed[1], message + " " + refreshed[2],
+        refreshed[0], refreshed[1], message + " " + refreshed[2], refreshed[3], refreshed[4],
     )
 
 
@@ -5482,7 +5623,7 @@ def _processed_result_append(selected_ids, query="", scope="selected"):
         records = [record for record in records if str(record["id"]) in selected]
     prompts = [str(record.get("prompt") or "").strip() for record in records]
     prompts = [prompt for prompt in prompts if prompt]
-    return "\n".join(prompts), (f"已准备 {len(prompts)} 条处理结果，可追加到当前 Prompt。" if prompts else "没有可追加的处理结果。")
+    return "\n".join(prompts), (f"已准备 {len(prompts)} 条结果，等待追加到当前 Prompt。" if prompts else "没有可追加的处理结果。")
 
 
 def _processed_result_enqueue(selected_ids, query="", queue_ids=None, generation_settings=None, scope="selected"):
@@ -5518,7 +5659,7 @@ def _processed_result_enqueue(selected_ids, query="", queue_ids=None, generation
             remaining.append(prompt)
     prompts = remaining
     if not prompts:
-        return batch_ids, "选中的处理结果已入队，没有新的未入队结果。"
+        return batch_ids, "所选结果均已入队。"
     submitted_batches = 0
     try:
         for start in range(0, len(prompts), 1000):
@@ -5533,7 +5674,7 @@ def _processed_result_enqueue(selected_ids, query="", queue_ids=None, generation
             submitted_batches += 1
     except Exception as error:
         return batch_ids, f"处理结果入队失败：{_safe_error(error)}"
-    return batch_ids, f"已将 {len(prompts)} 条处理结果加入 {submitted_batches} 个 txt2img 后台队列。"
+    return batch_ids, f"已入队 {len(prompts)} 条结果 · {submitted_batches} 个 txt2img 队列。"
 
 
 def _inline_cache_process_stage(stage, cancel_id):
@@ -5542,7 +5683,7 @@ def _inline_cache_process_stage(stage, cancel_id):
         return
     if not _INLINE_CACHE_PROCESS_LOCK.acquire(blocking=False):
         rows = _inline_cache_result_rows(stage)
-        yield stage, rows, rows[0][2] if rows else "", "已有缓存处理任务正在运行；当前结果未启动，可稍后继续。"
+        yield stage, rows, rows[0][2] if rows else "", "缓存处理任务运行中，请稍后继续。"
         return
     event_key = ""
     event = None
@@ -5622,11 +5763,8 @@ def _inline_cache_process_stage(stage, cancel_id):
 def _inline_cache_run(scope, record, source, query, output_mode, base_model_filter,
                       action, preset, base_model, instruction, cancel_id):
     records = [record] if scope == "当前记录" and record else (
-        _cache_records(query, 0, output_mode, base_model_filter, limit=MAX_CACHE_TRANSFORM_RECORDS + 1)
+        _cache_records(query, 0, output_mode, base_model_filter, limit=None)
         if scope == "全部筛选结果" else [])
-    if len(records) > MAX_CACHE_TRANSFORM_RECORDS:
-        yield {}, [], "", f"单批缓存处理最多 {MAX_CACHE_TRANSFORM_RECORDS} 条，本次未启动；请缩小筛选范围后重试。"
-        return
     canonical_preset = _canonical_preset(preset)
     _, resolved_model = _resolve_preset_model(canonical_preset, base_model)
     stage = {
@@ -5643,7 +5781,7 @@ def _inline_cache_run(scope, record, source, query, output_mode, base_model_filt
         },
     }
     if not records:
-        yield stage, [], "", "请先点击缓存记录，或调整筛选。"
+        yield stage, [], "", "请选择原始记录或调整搜索词。"
         return
     yield from _inline_cache_process_stage(stage, cancel_id)
 
@@ -5662,7 +5800,7 @@ def _inline_cache_enqueue_results(stage, selected_id=0, edited_result="", genera
         if str(item["record"]["id"]) not in queued_ids
     ]
     if not items:
-        return stage, batch_ids, "没有新的未入队处理结果。"
+        return stage, batch_ids, "所有处理结果均已入队。"
     selected_id = str(selected_id or "")
     edited_result = str(edited_result or "").strip()
     pending = []
@@ -5690,7 +5828,7 @@ def _inline_cache_enqueue_results(stage, selected_id=0, edited_result="", genera
     except Exception as error:
         return updated_stage, batch_ids, f"生图队列提交失败：{_safe_error(error)}"
     return updated_stage, batch_ids, (
-        f"已将 {len(pending)} 条已处理 Prompt 加入 {submitted_batches} 个 txt2img 后台生图队列。"
+        f"已入队 {len(pending)} 条结果 · {submitted_batches} 个 txt2img 队列。"
         "队列由 Forge 进程继续执行，关闭或离开浏览器不会停止。"
     )
 
@@ -5728,13 +5866,13 @@ def _inline_cache_cancel_queues(batch_ids):
 
 def _inline_cache_save(stage, scope, selected_id, edited_result):
     if not stage or not stage.get("complete"):
-        return stage or {}, "本次处理未完整完成；请重新处理后再保存。"
+        return stage or {}, "本次处理未完成，请重新处理后保存。"
     items = stage["items"]
     if scope == "当前结果":
         items = [item for item in items if str(item["record"]["id"]) == str(selected_id)]
         items = [{**item, "result": str(edited_result or "").strip()} for item in items]
     if not items or any(not item["result"].strip() for item in items):
-        return stage, "请选择有效结果，正面提示词不能为空。"
+        return stage, "请选择结果并填写 Prompt。"
     try:
         # All snapshots are checked within the same transaction as the writes.
         # A concurrent cache edit or deletion rolls the entire save back.
@@ -5778,10 +5916,14 @@ def _inline_cache_write(current, result, mode):
     return (current + "\n" + result if mode == "append" and current else result), "已写入正面 Prompt。"
 
 
-def _cache_picker_view(query="", output_mode="全部", base_model="全部", page=1):
-    table, _, message, page = _cache_page_update(query, 0, output_mode, base_model, page)
-    choices = [(f"#{row[1]} · {str(row[4])[:90]}", str(row[1])) for row in table["value"]]
-    return gr.update(choices=choices, value=None), message.split("。", 1)[0], page, {}, ""
+def _cache_picker_view(query="", page=1):
+    total = DB.count_prompts(str(query or ""))
+    pages = max(1, (total + CACHE_PAGE_SIZE - 1) // CACHE_PAGE_SIZE)
+    page = max(1, min(int(page or 1), pages))
+    records = _cache_records(query, limit=CACHE_PAGE_SIZE, offset=(page - 1) * CACHE_PAGE_SIZE)
+    choices = [(f"#{record['id']} · {_prompt_preview(record.get('prompt'), 90)}", str(record["id"])) for record in records]
+    message = f"匹配 {total} 条 · 第 {page}/{pages} 页"
+    return gr.update(choices=choices, value=None), message, page, {}, ""
 
 
 def _cache_picker_select(ident):
@@ -5798,22 +5940,17 @@ def _create_inline_cache_panel(slot, prompt_target, queue_controls):
     workflow = _workflow_settings()
     cache_inference = _processed_cache_inference_settings()
     initial_picker, initial_message, _, _, _ = _cache_picker_view()
-    with gr.Accordion("缓存 Prompt 处理", open=False, elem_id=prefix, elem_classes=["lps-inline-cache"]):
-        with gr.Row(elem_classes=["lps-form-row"]):
-            query = gr.Textbox(label="搜索缓存", lines=1, scale=3, elem_id=f"{prefix}_query")
-            fmt = gr.Dropdown(label="格式筛选", choices=["全部"] + list(PRESET_UI_CHOICES), value="全部", elem_id=f"{prefix}_format")
-            model_filter = gr.Dropdown(label="模型筛选", choices=["全部"] + list(MODEL_UI_CHOICES), value="全部", elem_id=f"{prefix}_model_filter")
-            refresh = gr.Button("筛选 / 刷新", size="sm", elem_id=f"{prefix}_refresh")
+    with gr.Accordion("缓存处理", open=False, elem_id=prefix, elem_classes=["lps-inline-cache"]):
+        query = gr.Textbox(label="搜索缓存", placeholder="关键词，回车搜索", lines=1, elem_id=f"{prefix}_query")
         with gr.Row(elem_classes=["lps-form-row"]):
             previous = gr.Button("上一页", size="sm", elem_id=f"{prefix}_previous")
-            page = gr.Number(label="缓存页码", value=1, minimum=1, precision=0, elem_id=f"{prefix}_page")
+            page = gr.Number(label="页码", value=1, minimum=1, precision=0, elem_id=f"{prefix}_page")
             following = gr.Button("下一页", size="sm", elem_id=f"{prefix}_next")
             browse_status = gr.Markdown(initial_message)
-        picker = gr.Dropdown(label="选择原始缓存", choices=initial_picker["choices"], value=None,
+        picker = gr.Dropdown(label="原始记录", choices=initial_picker["choices"], value=None,
                              elem_id=f"{prefix}_selection")
         selected = gr.State({})
-        with gr.Accordion("查看 / 编辑本次输入", open=False):
-            source = gr.Textbox(label="原始 Prompt", lines=4, max_lines=24, elem_id=f"{prefix}_source")
+        source = gr.State("")
         with gr.Row(elem_classes=["lps-form-row"]):
             model_preset = gr.Dropdown(
                 label="模型预设", choices=MODEL_PRESET_UI_CHOICES,
@@ -5823,9 +5960,9 @@ def _create_inline_cache_panel(slot, prompt_target, queue_controls):
             preset = gr.State(workflow["preset"])
             model = gr.State(workflow["base_model"])
             action = gr.Radio(label="操作", choices=ACTION_UI_CHOICES, value="Polish", elem_id=f"{prefix}_action")
-        instruction = gr.Textbox(label="处理要求（可选）", lines=1, max_lines=6, elem_id=f"{prefix}_instruction")
-        with gr.Accordion("处理结果库独立 LLM 参数", open=False, visible=False, elem_classes=["lps-settings-section"]):
-            gr.Markdown("仅影响缓存 Prompt 处理并写入处理结果库；服务商、地址、模型和凭据继承主连接，推理参数独立保存。")
+        instruction = gr.Textbox(label="处理要求", lines=1, max_lines=6, elem_id=f"{prefix}_instruction")
+        with gr.Accordion("处理参数", open=False, visible=False, elem_classes=["lps-settings-section"]):
+            gr.Markdown("与设置页的“处理模型”共用配置，结果保存到处理结果库。")
             with gr.Row(elem_classes=["lps-model-settings-row"]):
                 cache_temperature = gr.Number(label="温度", value=cache_inference["temperature"], minimum=0, maximum=2, step=0.05)
                 cache_top_p = gr.Number(label="Top P", value=cache_inference["top_p"], minimum=0, maximum=1, step=0.01)
@@ -5839,28 +5976,29 @@ def _create_inline_cache_panel(slot, prompt_target, queue_controls):
             with gr.Row(elem_classes=["lps-model-settings-row"]):
                 cache_thinking_budget = gr.Number(label="思考预算", value=cache_inference["thinking_budget"], minimum=0, maximum=262144, precision=0)
                 cache_reasoning_effort = gr.Dropdown(label="推理强度", choices=[("默认", ""), ("低", "low"), ("中", "medium"), ("高", "high")], value=cache_inference["reasoning_effort"])
-                cache_save = gr.Button("保存处理结果库参数")
+                cache_save = gr.Button("保存参数")
             cache_settings_status = gr.Markdown(elem_classes=["lps-status"])
         with gr.Row(elem_classes=["lps-form-row"]):
-            scope = gr.Radio(label="处理范围", choices=["当前记录", "全部筛选结果"], value="当前记录", elem_id=f"{prefix}_scope")
-            run = gr.Button("开始处理", variant="primary", size="sm", elem_id=f"{prefix}_run")
-            resume = gr.Button("继续处理未完成", size="sm", elem_id=f"{prefix}_resume")
+            run_one = gr.Button("处理当前记录", variant="primary", size="sm", elem_id=f"{prefix}_run")
+            run_all = gr.Button("处理全部搜索结果", size="sm", elem_id=f"{prefix}_run_all")
+            resume = gr.Button("继续未完成", size="sm", elem_id=f"{prefix}_resume")
             cancel = gr.Button("取消", variant="stop", size="sm", elem_id=f"{prefix}_cancel")
         status = gr.Markdown("总计 0 · 已处理 0 · 未处理 0 · 失败 0", elem_id=f"{prefix}_status")
         stage, cancel_id, result_id = (
             gr.State({}), gr.State(lambda: uuid.uuid4().hex), gr.State(0),
         )
         with gr.Column(visible=False) as result_panel:
-            result_page = gr.Number(label="结果页码（每页 50 条）", value=1, minimum=1, precision=0, elem_id=f"{prefix}_result_page")
-            results = gr.Dataframe(headers=["序号", "ID", "处理后的正面提示词"], datatype=["number", "number", "str"],
-                                   type="array", interactive=False, wrap=True, height=260, visible=False,
+            result_page = gr.Number(label="结果页码（50 条/页）", value=1, minimum=1, precision=0, elem_id=f"{prefix}_result_page")
+            results = gr.Dataframe(headers=["序号", "ID", "处理结果"], datatype=["number", "number", "str"],
+                                   type="array", interactive=False, wrap=False, height=260, visible=False,
+                                   column_widths=[80, 100, 600],
                                    elem_id=f"{prefix}_results", elem_classes=["lps-table", "lps-cache-table", "lps-result-table"])
-            result = gr.Textbox(label="选中结果（可编辑）", lines=5, max_lines=24, elem_id=f"{prefix}_result")
+            result = gr.Textbox(label="当前结果", lines=5, max_lines=24, elem_id=f"{prefix}_result")
             with gr.Row(elem_classes=["lps-form-row"]):
                 write_mode = gr.Radio(label="写入方式", choices=[("追加", "append"), ("替换", "replace")], value="append", elem_id=f"{prefix}_write_mode")
                 write = gr.Button("写入 txt2img", size="sm", interactive=prompt_target is not None, elem_id=f"{prefix}_write")
                 enqueue_images = gr.Button(
-                    "将已处理结果加入生图队列", variant="primary", size="sm",
+                    "全部结果加入生图队列", variant="primary", size="sm",
                     elem_id=f"{prefix}_enqueue_images",
                 )
             if prompt_target is None:
@@ -5868,15 +6006,15 @@ def _create_inline_cache_panel(slot, prompt_target, queue_controls):
             enqueue_status = gr.Markdown(elem_id=f"{prefix}_queue_status")
             with gr.Row():
                 queue_refresh = gr.Button("刷新生图进度", size="sm", elem_id=f"{prefix}_queue_refresh")
-                queue_cancel = gr.Button("取消等待中的生图", size="sm", elem_id=f"{prefix}_queue_cancel")
+                queue_cancel = gr.Button("取消待生图任务", size="sm", elem_id=f"{prefix}_queue_cancel")
             with gr.Accordion("覆盖原始缓存", open=False):
                 with gr.Row(elem_classes=["lps-form-row"]):
-                    save_one = gr.Button("用当前结果覆盖原始记录", size="sm", elem_id=f"{prefix}_save_one")
-                    save_all = gr.Button("用全部结果覆盖原始记录", size="sm", elem_id=f"{prefix}_save_all")
+                    save_one = gr.Button("覆盖当前原始记录", size="sm", elem_id=f"{prefix}_save_one")
+                    save_all = gr.Button("覆盖全部对应原始记录", size="sm", elem_id=f"{prefix}_save_all")
 
-        def process(*args):
-            for snapshot, rows, text, message in _inline_cache_run(*args):
-                yield snapshot, gr.update(value=rows, visible=bool(rows)), text, message, (rows[0][1] if rows else 0), 1, gr.update(visible=bool(rows))
+        def process(scope, record, source_text, query_text, *args):
+            for snapshot, rows, text, message in _inline_cache_run(scope, record, source_text, query_text, "全部", "全部", *args):
+                yield snapshot, _inline_cache_table_update(rows), text, message, (rows[0][1] if rows else 0), 1, gr.update(visible=bool(rows))
 
         def resume_process(snapshot, ident, edited, request_id):
             if edited and ident:
@@ -5885,11 +6023,11 @@ def _create_inline_cache_panel(slot, prompt_target, queue_controls):
                         item["result"] = str(edited).strip()
                         break
             for updated, rows, text, message in _inline_cache_resume(snapshot, request_id):
-                yield updated, gr.update(value=rows, visible=bool(rows)), text, message, (rows[0][1] if rows else 0), 1, gr.update(visible=bool(rows))
+                yield updated, _inline_cache_table_update(rows), text, message, (rows[0][1] if rows else 0), 1, gr.update(visible=bool(rows))
 
         def result_browse(s, p):
             rows, ident, text, actual_page = _inline_cache_result_view(s, p)
-            return gr.update(value=rows, visible=bool(rows)), ident, text, actual_page
+            return _inline_cache_table_update(rows), ident, text, actual_page
 
         def select_result(stage_value, page_value, evt: gr.SelectData):
             rows = _inline_cache_result_rows(stage_value, page_value)
@@ -5908,7 +6046,7 @@ def _create_inline_cache_panel(slot, prompt_target, queue_controls):
 
         def save_view(s, save_scope, i, r, p, record, source_text):
             values = list(_inline_cache_save_view(s, save_scope, i, r, p, record, source_text))
-            values[2] = gr.update(value=values[2], visible=bool(values[2]))
+            values[2] = _inline_cache_table_update(values[2])
             values.append(gr.update(visible=bool(values[0])))
             return values
 
@@ -5919,17 +6057,18 @@ def _create_inline_cache_panel(slot, prompt_target, queue_controls):
                     cache_send_temperature, cache_top_p, cache_top_k],
             outputs=cache_settings_status,
         )
-        browse_inputs = [query, fmt, model_filter, page]
+        browse_inputs = [query, page]
         browse_outputs = [picker, browse_status, page, selected, source]
-        refresh.click(_cache_picker_view, inputs=[query, fmt, model_filter], outputs=browse_outputs)
-        query.submit(_cache_picker_view, inputs=[query, fmt, model_filter], outputs=browse_outputs)
-        previous.click(lambda q, f, m, p: _cache_picker_view(q, f, m, int(p or 1) - 1), inputs=browse_inputs, outputs=browse_outputs)
-        following.click(lambda q, f, m, p: _cache_picker_view(q, f, m, int(p or 1) + 1), inputs=browse_inputs, outputs=browse_outputs)
+        query.submit(_cache_picker_view, inputs=query, outputs=browse_outputs, queue=False)
+        previous.click(lambda q, p: _cache_picker_view(q, int(p or 1) - 1), inputs=browse_inputs, outputs=browse_outputs)
+        following.click(lambda q, p: _cache_picker_view(q, int(p or 1) + 1), inputs=browse_inputs, outputs=browse_outputs)
         page.submit(_cache_picker_view, inputs=browse_inputs, outputs=browse_outputs)
         picker.input(_cache_picker_select, inputs=picker, outputs=[selected, source])
         model_preset.change(_model_preset_state, inputs=model_preset, outputs=[preset, model], queue=False)
-        run.click(process, inputs=[scope, selected, source, query, fmt, model_filter, action, preset, model, instruction, cancel_id],
-                  outputs=[stage, results, result, status, result_id, result_page, result_panel])
+        run_one.click(process, inputs=[gr.State("当前记录"), selected, source, query, action, preset, model, instruction, cancel_id],
+                      outputs=[stage, results, result, status, result_id, result_page, result_panel])
+        run_all.click(process, inputs=[gr.State("全部筛选结果"), selected, source, query, action, preset, model, instruction, cancel_id],
+                      outputs=[stage, results, result, status, result_id, result_page, result_panel])
         resume.click(
             resume_process, inputs=[stage, result_id, result, cancel_id],
             outputs=[stage, results, result, status, result_id, result_page, result_panel],
@@ -5939,8 +6078,8 @@ def _create_inline_cache_panel(slot, prompt_target, queue_controls):
         results.select(select_result, inputs=[stage, result_page], outputs=[result_id, result])
         save_inputs = [stage, result_id, result, result_page, selected, source]
         save_outputs = [stage, status, results, result_id, result, result_page, selected, source, result_panel]
-        def refresh_saved(q, f, m, p, record):
-            choices, message, actual_page, _, _ = _cache_picker_view(q, f, m, p)
+        def refresh_saved(q, p, record):
+            choices, message, actual_page, _, _ = _cache_picker_view(q, p)
             if record:
                 ident = str(record["id"])
                 if not any(value == ident for _, value in choices["choices"]):
@@ -5968,7 +6107,7 @@ def _inline_source_controls(source):
     name = names.get(source)
     return (
         gr.update(visible=name is None),
-        ("" if name else "使用 LLM 提示词工作室的模型与推理设置。"),
+        ("" if name else "使用工作室的生成模型和参数。"),
         gr.update(visible=name is not None),
     )
 
@@ -5987,11 +6126,11 @@ def _create_inline_panel(slot, prompt_target):
                 elem_id=f"llm_prompt_studio_{slot}_inline_source",
             )
             source_hint = gr.Markdown(
-                "使用 LLM 提示词工作室的模型与推理设置。",
+                "使用工作室的生成模型和参数。",
                 elem_id=f"llm_prompt_studio_{slot}_inline_source_hint", elem_classes=["lps-source-hint"],
             )
             inline_cache_cursor = gr.Number(
-                label="缓存读取序号（ID）", value=None, minimum=0, precision=0, visible=False,
+                label="缓存读取位置（ID）", info="从该 ID 之后读取", value=None, minimum=0, precision=0, visible=False,
                 elem_id=f"llm_prompt_studio_{slot}_inline_cache_cursor", scale=1,
             )
             with gr.Column(elem_id=f"llm_prompt_studio_{slot}_inline_llm") as llm_fields:
@@ -6001,7 +6140,7 @@ def _create_inline_panel(slot, prompt_target):
                         elem_id=f"llm_prompt_studio_{slot}_inline_request",
                     )
                     inline_variation = gr.Textbox(
-                        label="变化维度（可选）", lines=2, max_lines=8,
+                        label="变化维度", lines=2, max_lines=8,
                         placeholder="动作、场景、镜头、光线",
                         elem_id=f"llm_prompt_studio_{slot}_inline_variation",
                     )
@@ -6010,7 +6149,7 @@ def _create_inline_panel(slot, prompt_target):
                         label="快速模板", choices=_template_choices(),
                         value=_default_template_choice(), elem_id=f"llm_prompt_studio_{slot}_inline_template_choice",
                     )
-                    inline_template_button = gr.Button("填入模板", size="sm", scale=0, min_width=100, elem_id=f"llm_prompt_studio_{slot}_inline_template_button")
+                    inline_template_button = gr.Button("套用模板", size="sm", scale=0, min_width=100, elem_id=f"llm_prompt_studio_{slot}_inline_template_button")
                     _INLINE_TEMPLATE_COMPONENTS[slot] = inline_template_choice
                 _INLINE_TEMPLATE_EDITORS[slot] = _create_template_editor(
                     f"llm_prompt_studio_{slot}_inline", inline_template_choice,
@@ -6027,12 +6166,12 @@ def _create_inline_panel(slot, prompt_target):
                         elem_id=f"llm_prompt_studio_{slot}_inline_stop",
                     )
             gr.Checkbox(
-                label="启用缓存 Prompt 注入", value=False,
+                label="启用缓存注入", value=False,
                 elem_id=f"llm_prompt_studio_{slot}_inline_cache_enabled",
             )
             with gr.Row(elem_classes=["lps-form-row", "lps-inline-merge"]):
                 inline_write_mode = gr.Dropdown(
-                    label="与当前 Prompt 合并方式",
+                    label="写入方式",
                     choices=[
                         ("追加到后面", "append_end"),
                         ("追加到前面", "append_start"),
@@ -6047,7 +6186,7 @@ def _create_inline_panel(slot, prompt_target):
                     placeholder="例如 {{LLM}}",
                     elem_id=f"llm_prompt_studio_{slot}_inline_marker",
                 )
-            gr.HTML("缓存注入关闭", elem_id=f"llm_prompt_studio_{slot}_inline_loop_status", elem_classes=["lps-status"])
+            gr.HTML("缓存注入已关闭", elem_id=f"llm_prompt_studio_{slot}_inline_loop_status", elem_classes=["lps-status"])
             gr.HTML("", elem_id=f"llm_prompt_studio_{slot}_inline_queue_log", elem_classes=["lps-auto-loop-log"])
             source_outputs = [llm_fields, source_hint, inline_cache_cursor]
             inline_source.change(_inline_source_controls, inputs=[inline_source], outputs=source_outputs, queue=False)
@@ -6105,9 +6244,9 @@ def _wd14_download_details(model_id):
 
 def _wd14_download_model(model_id, directory="", current=""):
     if model_id not in MODEL_CATALOG:
-        yield gr.update(), "请先选择要下载的模型。", gr.update(open=True), gr.update(interactive=False)
+        yield gr.update(), "请选择下载模型。", gr.update(open=True), gr.update(interactive=False)
         return
-    yield gr.update(), "正在检查所选模型…", gr.update(open=True), gr.update(interactive=False)
+    yield gr.update(), "检查模型中…", gr.update(open=True), gr.update(interactive=False)
     try:
         for message, model_path in download_model(model_id, directory):
             if model_path:
@@ -6131,9 +6270,9 @@ def _wd14_interrogate(image, model, threshold, character_threshold=0.85):
         family = "CL Tagger" if details.get("family") == "cl" else "WD14"
         return tags, f"本地 {family} · {len(details.get('tags') or [])} 个标签", record
     except ImportError as error:
-        return "", f"内置反推缺少本地运行依赖：{error}", {}
+        return "", f"反推依赖缺失：{error}", {}
     except Exception as error:
-        return "", f"本地反推识别失败：{_safe_error(error)}", {}
+        return "", f"反推失败：{_safe_error(error)}", {}
 
 
 def _wd14_release_after_batch():
@@ -6228,7 +6367,7 @@ def _wd14_run_batch(folder, recursive, model, threshold, character_threshold, ta
         try:
             return interrogate_image_detailed(image, model_path, general, character)
         except ImportError as error:
-            raise RuntimeError(f"内置反推缺少本地运行依赖：{error}") from error
+            raise RuntimeError(f"反推依赖缺失：{error}") from error
     try:
         yield _wd14_batch_view(job.snapshot())
         for snapshot in job.iter_run(interrogate_fn=infer, retry_failed=mode == "retry"):
@@ -6306,7 +6445,7 @@ def _wd14_write_single(prompt, current, mode, current_script=None):
     current = str(current or "").strip()
     value = f"{current.rstrip(', ')}, {incoming}" if mode == "append" and current else incoming
     script = gr.update(value="None") if current_script == "Prompts from File or Textbox" else gr.update()
-    return value, "已送入 txt2img，点击生成即可生图。", script
+    return value, "已写入 txt2img，点击“生成”生图。", script
 
 
 def _wd14_write_batch(records):
@@ -6316,7 +6455,7 @@ def _wd14_write_batch(records):
         return gr.update(), gr.update(), "没有可送入的反推结果。"
     # Forge uses shlex: quote each prompt so apparent --options remain text.
     lines = "\n".join("--prompt " + shlex.quote(" ".join(prompt.splitlines())) for prompt in prompts)
-    return lines, gr.update(value="Prompts from File or Textbox"), f"已送入 txt2img 批量列表：{len(prompts)} 条，点击生成开始。"
+    return lines, gr.update(value="Prompts from File or Textbox"), f"已写入 txt2img 批量列表，共 {len(prompts)} 条。点击“生成”开始。"
 
 
 def _wd14_native_batch_components():
@@ -6514,437 +6653,6 @@ def _api_auto_loop_generate(payload: dict[str, Any]):
     return {"prompt": generated, "system_prompt": system, "status": status}
 
 
-HANDOFF_STATUS_LABELS = {
-    "pending": "待处理",
-    "processing": "处理中",
-    "completed": "已完成",
-    "error": "处理失败",
-    "skipped": "已跳过",
-}
-
-
-def _normalize_ranbooru_handoff(payload: dict[str, Any]) -> dict[str, Any]:
-    payload = dict(payload or {})
-    allowed = {
-        "ranbooru_id", "database_key", "tags_prompt", "natural_prompt", "selected_prompt",
-        "selected_is_natural", "rating", "source_score", "booru", "post_id", "source_url",
-    }
-    unknown = sorted(set(payload) - allowed)
-    if unknown:
-        raise ValueError(f"Ranbooru 交接包含不支持的字段：{', '.join(unknown)}")
-    if "selected_is_natural" in payload and type(payload["selected_is_natural"]) is not bool:
-        raise ValueError("Ranbooru 交接字段 selected_is_natural 必须是布尔值")
-    tags_prompt = str(payload.get("tags_prompt") or "").strip()
-    natural_prompt = str(payload.get("natural_prompt") or "").strip()
-    selected_prompt = str(payload.get("selected_prompt") or "").strip()
-    if max(len(tags_prompt), len(natural_prompt), len(selected_prompt)) > 100000:
-        raise ValueError("Ranbooru 交接 Prompt 超过 100000 字符上限")
-    selected_is_natural = _coerce_bool(payload.get("selected_is_natural"), False)
-    if not tags_prompt and selected_prompt and not selected_is_natural:
-        tags_prompt = selected_prompt
-    if not natural_prompt and selected_prompt and selected_is_natural:
-        natural_prompt = selected_prompt
-    if not tags_prompt and not natural_prompt:
-        raise ValueError("Ranbooru 交接没有可用的 Tag Prompt 或自然语言 Prompt")
-    database_key = str(payload.get("database_key") or "").strip().lower()
-    if database_key and not re.fullmatch(r"[0-9a-f]{16}", database_key):
-        raise ValueError("Ranbooru 交接字段 database_key 必须是 16 位十六进制字符串")
-    if not database_key:
-        database_key = hashlib.sha256((tags_prompt or natural_prompt).encode("utf-8")).hexdigest()[:16]
-    source_id = str(payload.get("ranbooru_id") or "").strip()
-    if source_id and not re.fullmatch(r"[a-zA-Z0-9_.-]{1,120}", source_id):
-        raise ValueError("Ranbooru 交接字段 ranbooru_id 包含不支持的字符或长度")
-    if not source_id:
-        source_id = hashlib.sha256((tags_prompt or natural_prompt).encode("utf-8")).hexdigest()[:16]
-    try:
-        source_score = int(float(payload.get("source_score") or 0))
-    except (TypeError, ValueError, OverflowError):
-        source_score = 0
-    return {
-        "ranbooru_id": source_id,
-        "database_key": database_key,
-        "tags_prompt": tags_prompt,
-        "natural_prompt": natural_prompt,
-        "selected_prompt": selected_prompt or natural_prompt or tags_prompt,
-        "selected_is_natural": selected_is_natural,
-        "rating": str(payload.get("rating") or "").strip().lower()[:32],
-        "source_score": source_score,
-        "booru": str(payload.get("booru") or "").strip()[:80],
-        "post_id": str(payload.get("post_id") or "").strip()[:120],
-        "source_url": str(payload.get("source_url") or "").strip()[:1000],
-    }
-
-
-def _handoff_source_ref(payload: dict[str, Any]) -> str:
-    return f"ranbooru:{payload['database_key']}:{payload['ranbooru_id']}"
-
-
-def _handoff_safety(rating: str, fallback: str = "SFW") -> str:
-    value = str(rating or "").strip().lower()
-    if value in {"q", "questionable", "e", "explicit", "nsfw"}:
-        return "NSFW"
-    if value in {"g", "general", "safe", "s", "sensitive"}:
-        return "SFW"
-    return fallback if fallback in {"SFW", "NSFW"} else "SFW"
-
-
-def receive_ranbooru_handoff(payload: dict[str, Any], action: str = "send") -> dict[str, Any]:
-    normalized = _normalize_ranbooru_handoff(payload)
-    handoff_id = DB.save_handoff(normalized, "ranbooru", _handoff_source_ref(normalized), action)
-    return {
-        "handoff_id": handoff_id,
-        "status": "已发送到 LLM 提示词工作室。" if action == "send" else "已加入 LLM 处理队列。",
-    }
-
-
-def _normalize_generic_handoff(payload: dict[str, Any]) -> dict[str, Any]:
-    """Normalize a plugin-neutral raw prompt handoff.
-
-    Ranbooru keeps its richer adapter above; other extensions only need a
-    stable source identity and one raw prompt string.
-    """
-    payload = dict(payload or {})
-    allowed = {"schema", "source_kind", "source_ref", "source_id", "prompt", "raw_prompt", "negative_prompt", "metadata"}
-    unknown = sorted(set(payload) - allowed)
-    if unknown:
-        raise ValueError(f"通用交接包含不支持的字段：{', '.join(unknown)}")
-    schema = str(payload.get("schema") or "prompt_studio.handoff.v1").strip()
-    if schema != "prompt_studio.handoff.v1":
-        raise ValueError("通用交接 schema 必须是 prompt_studio.handoff.v1")
-    source_kind = str(payload.get("source_kind") or "").strip()
-    if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,80}", source_kind) or source_kind.casefold() == "ranbooru":
-        raise ValueError("通用交接必须提供 1 到 80 个字符的非 Ranbooru source_kind")
-    raw_prompt_value = payload.get("raw_prompt")
-    prompt_value = payload.get("prompt")
-    if raw_prompt_value is not None and not isinstance(raw_prompt_value, str):
-        raise ValueError("通用交接 raw_prompt 必须是字符串")
-    if prompt_value is not None and not isinstance(prompt_value, str):
-        raise ValueError("通用交接 prompt 必须是字符串")
-    prompt = str(raw_prompt_value or prompt_value or "").strip()
-    if not prompt:
-        raise ValueError("通用交接没有可用的原始 Prompt")
-    if len(prompt) > 16000:
-        raise ValueError("通用交接原始 Prompt 超过 16000 字符上限")
-    negative_prompt_value = payload.get("negative_prompt")
-    if negative_prompt_value is not None and not isinstance(negative_prompt_value, str):
-        raise ValueError("通用交接 negative_prompt 必须是字符串")
-    negative_prompt = str(negative_prompt_value or "").strip()
-    if len(negative_prompt) > 16000:
-        raise ValueError("通用交接负面 Prompt 超过 16000 字符上限")
-    if negative_prompt and len(prompt) + len("\n\nNEGATIVE PROMPT (avoid these concepts):\n") + len(negative_prompt) > 16000:
-        raise ValueError("通用交接 Prompt 与负面 Prompt 合计超过 16000 字符上限")
-    metadata = payload.get("metadata", {})
-    if metadata is None:
-        metadata = {}
-    if not isinstance(metadata, dict):
-        raise ValueError("通用交接 metadata 必须是对象")
-    try:
-        metadata_json = json.dumps(metadata, ensure_ascii=False, separators=(",", ":"))
-        metadata_size = len(metadata_json.encode("utf-8"))
-    except (TypeError, ValueError) as error:
-        raise ValueError("通用交接 metadata 必须可序列化为 JSON") from error
-    if metadata_size > 32768:
-        raise ValueError("通用交接 metadata 超过 32KB 限制")
-    source_ref = str(payload.get("source_ref") or payload.get("source_id") or "").strip()[:500]
-    if not source_ref:
-        # Derive an idempotency key from the complete normalized payload so a
-        # negative prompt or metadata change cannot overwrite a different
-        # handoff that omitted an explicit source reference.
-        canonical = json.dumps(
-            {
-                "source_kind": source_kind,
-                "raw_prompt": prompt,
-                "negative_prompt": negative_prompt,
-                "metadata": metadata,
-            },
-            ensure_ascii=False,
-            separators=(",", ":"),
-            sort_keys=True,
-        )
-        source_ref = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
-    return {
-        "schema": schema,
-        "source_kind": source_kind,
-        "source_ref": source_ref,
-        "raw_prompt": prompt,
-        "negative_prompt": negative_prompt,
-        "metadata": metadata,
-    }
-
-
-def receive_handoff(payload: dict[str, Any], action: str = "send") -> dict[str, Any]:
-    """Receive versioned generic handoffs and the legacy Ranbooru shape."""
-    payload = dict(payload or {})
-    if "schema" in payload:
-        normalized = _normalize_generic_handoff(payload)
-    elif any(key in payload for key in ("ranbooru_id", "tags_prompt", "natural_prompt", "selected_prompt")):
-        return receive_ranbooru_handoff(payload, action)
-    else:
-        normalized = _normalize_generic_handoff(payload)
-    handoff_id = DB.save_handoff(
-        normalized, normalized["source_kind"], normalized["source_ref"], action,
-    )
-    return {
-        "handoff_id": handoff_id,
-        "status": "已加入 LLM 处理队列。" if action != "send" else "已发送到 LLM 提示词工作室。",
-    }
-
-
-def _process_handoff_record(record: dict[str, Any]) -> dict[str, Any]:
-    if record.get("status") == "completed" and str(record.get("result_prompt") or "").strip():
-        return {
-            "handoff_id": record["id"], "prompt": record["result_prompt"], "system_prompt": "",
-            "status": f"{record.get('source_kind') or '插件'} 实时处理已完成，复用已有结果，未重复请求 LLM。",
-        }
-    claimed = DB.claim_handoff(record["id"])
-    if claimed is None:
-        latest = DB.get_handoff(record["id"])
-        if latest and latest.get("status") == "completed" and str(latest.get("result_prompt") or "").strip():
-            return {
-                "handoff_id": latest["id"], "prompt": latest["result_prompt"], "system_prompt": "",
-                "status": f"{latest.get('source_kind') or '插件'} 实时处理已完成，复用已有结果，未重复请求 LLM。",
-            }
-        raise ValueError("交接记录正在处理，或当前状态不允许重复执行")
-    record = claimed
-    if record.get("payload_decode_error"):
-        message = str(record["payload_decode_error"])
-        DB.update_handoff(
-            record["id"], "error", error=message,
-            expected_claim_token=record.get("claim_token"), expected_revision=record.get("revision"),
-        )
-        raise ValueError(message)
-    payload = record.get("payload") or {}
-    source_kind = str(record.get("source_kind") or "ranbooru")
-    workflow = _workflow_settings()
-    connection = _handoff_inference_settings()
-    preset = workflow["preset"]
-    base_model = workflow["base_model"]
-    safety = _handoff_safety(payload.get("rating", ""), workflow["safety"])
-    if source_kind == "ranbooru":
-        selected_prompt = str(payload.get("selected_prompt") or "").strip()
-        natural_prompt = str(payload.get("natural_prompt") or "").strip()
-        selected_is_natural = _coerce_bool(payload.get("selected_is_natural"), False) and bool(natural_prompt)
-        source_tags = "" if selected_is_natural else str(payload.get("tags_prompt") or "").strip()
-        request = natural_prompt if selected_is_natural else str(natural_prompt or selected_prompt).strip()
-    else:
-        source_tags = ""
-        request = str(payload.get("raw_prompt") or payload.get("prompt") or "").strip()
-        negative_prompt = str(payload.get("negative_prompt") or "").strip()
-        if negative_prompt:
-            request = f"{request}\n\nNEGATIVE PROMPT (avoid these concepts):\n{negative_prompt}"
-    if source_kind == "ranbooru":
-        negative_prompt = ""
-    if not source_tags and not request:
-        message = "交接记录没有可处理的 Prompt"
-        DB.update_handoff(
-            record["id"], "error", error=message,
-            expected_claim_token=record.get("claim_token"), expected_revision=record.get("revision"),
-        )
-        raise ValueError(message)
-    profile_key = hashlib.sha256(f"{preset}\x1f{base_model}".encode("utf-8")).hexdigest()[:12]
-    prompt_source_ref = f"{record['source_ref']}:llm:{profile_key}"
-    generated = system = status = ""
-    try:
-        generated, system, status = _generate(
-            request, source_tags, preset, workflow["system_override"], base_model, safety,
-            workflow["nsfw_injection"], workflow["user_instruction"],
-            connection["provider"], connection["endpoint"], connection["model"], "",
-            connection["temperature"], connection["timeout"], connection["max_tokens"],
-            connection["send_temperature"],
-            _coerce_bool(workflow["remove_bad"], True), workflow["remove_terms"],
-            _coerce_bool(workflow["shuffle"]), _coerce_bool(workflow["spaces"]),
-            workflow["max_tags"], workflow["structured_mode"], workflow["region_count"],
-            0, False, source_kind, prompt_source_ref, False,
-            connection_settings=connection, preserve_inference_settings=True,
-        )
-    except Exception as error:
-        generated = ""
-        status = f"未预期异常：{error}"
-    if generated:
-        try:
-            with DB.lock:
-                current = DB.get_handoff(record["id"])
-                owns_revision = bool(
-                    current
-                    and current.get("status") == "processing"
-                    and current.get("claim_token") == record.get("claim_token")
-                    and current.get("revision") == record.get("revision")
-                )
-                if not owns_revision:
-                    raise ValueError("交接已被新版本替代；旧 LLM 结果已丢弃")
-                DB.save_prompt(
-                    generated, negative_prompt, preset, base_model, 0, source_tags or request,
-                    score_source="unrated", score_reason=f"{source_kind} 交接未评分",
-                    source_kind=source_kind, source_ref=prompt_source_ref, dedupe=True,
-                )
-                completed = DB.update_handoff(
-                    record["id"], "completed", result_prompt=generated,
-                    expected_claim_token=record.get("claim_token"), expected_revision=record.get("revision"),
-                )
-                if not completed:
-                    raise ValueError("交接已被新版本替代；旧 LLM 结果已丢弃")
-        except ValueError:
-            raise
-        except Exception as error:
-            cache_error = f"缓存交接结果失败：{error}"
-            DB.update_handoff(
-                record["id"], "error", error=cache_error,
-                expected_claim_token=record.get("claim_token"), expected_revision=record.get("revision"),
-            )
-            raise ValueError(f"{cache_error}；记录已保留，可手动重试") from error
-        return {
-            "handoff_id": record["id"], "prompt": generated, "system_prompt": system,
-            "status": f"{source_kind} 交接处理完成（LLM 请求 1 次）：{status}",
-        }
-    if not DB.update_handoff(
-        record["id"], "error", error=status,
-        expected_claim_token=record.get("claim_token"), expected_revision=record.get("revision"),
-    ):
-        raise ValueError("交接已被新版本替代；旧 LLM 错误结果已丢弃")
-    raise ValueError(f"{source_kind} 交接处理失败，已记录并可手动重试：{status}")
-
-
-def process_ranbooru_handoff(payload_or_id: dict[str, Any] | int | str) -> dict[str, Any]:
-    if isinstance(payload_or_id, dict):
-        received = receive_ranbooru_handoff(payload_or_id, "process_and_cache")
-        record = DB.get_handoff(received["handoff_id"])
-    else:
-        try:
-            record = DB.get_handoff(int(payload_or_id))
-        except (TypeError, ValueError, OverflowError) as error:
-            raise ValueError("请选择有效的 Ranbooru 交接记录") from error
-    if not record:
-        raise ValueError("Ranbooru 交接记录不存在或已被清理")
-    return _process_handoff_record(record)
-
-
-def process_handoff(payload_or_id: dict[str, Any] | int | str) -> dict[str, Any]:
-    if isinstance(payload_or_id, dict):
-        handoff_id = payload_or_id.get("handoff_id")
-        if handoff_id is not None and set(payload_or_id).issubset({"handoff_id"}):
-            try:
-                record = DB.get_handoff(int(handoff_id))
-            except (TypeError, ValueError, OverflowError) as error:
-                raise ValueError("请选择有效的交接记录") from error
-        else:
-            received = receive_handoff(payload_or_id, "process_and_cache")
-            record = DB.get_handoff(received["handoff_id"])
-    else:
-        try:
-            record = DB.get_handoff(int(payload_or_id))
-        except (TypeError, ValueError, OverflowError) as error:
-            raise ValueError("请选择有效的交接记录") from error
-    if not record:
-        raise ValueError("交接记录不存在或已被清理")
-    return _process_handoff_record(record)
-
-
-def _handoff_views(selected=None):
-    records = DB.list_handoffs()
-    rows, choices = [], []
-    for record in records:
-        payload = record.get("payload") or {}
-        preview = " ".join(str(
-            payload.get("selected_prompt") or payload.get("natural_prompt") or
-            payload.get("raw_prompt") or payload.get("prompt") or payload.get("tags_prompt") or ""
-        ).split())
-        if len(preview) > 72:
-            preview = preview[:69] + "..."
-        label = HANDOFF_STATUS_LABELS.get(record["status"], record["status"])
-        choices.append((f"#{record['id']} | {label} | {preview}", str(record["id"])))
-        rows.append([
-            record["id"], label, record["attempts"], record.get("source_kind", ""),
-            payload.get("rating", ""), payload.get("source_score", 0),
-            payload.get("tags_prompt", "") or payload.get("raw_prompt", "") or payload.get("prompt", ""),
-            payload.get("natural_prompt", "") or payload.get("negative_prompt", ""),
-            record.get("error") or record.get("payload_decode_error", ""), record.get("result_prompt", ""),
-        ])
-    available = {value for _, value in choices}
-    selected_value = str(selected or "")
-    retained = selected_value if selected_value in available else (choices[0][1] if choices else None)
-    status = f"交接 {len(records)} 条"
-    return gr.update(value=rows), gr.update(choices=choices, value=retained), status
-
-
-def _inline_ranbooru_handoff_views(selected=None):
-    records = [record for record in DB.list_handoffs() if record.get("source_kind") == "ranbooru"]
-    choices = []
-    for record in records:
-        payload = record.get("payload") or {}
-        preview = " ".join(str(
-            payload.get("selected_prompt") or payload.get("natural_prompt") or payload.get("tags_prompt") or ""
-        ).split())
-        if len(preview) > 72:
-            preview = preview[:69] + "..."
-        label = HANDOFF_STATUS_LABELS.get(record.get("status"), record.get("status", ""))
-        choices.append((f"#{record['id']} | {label} | {preview}", str(record["id"])))
-    available = {value for _, value in choices}
-    selected_value = str(selected or "")
-    retained = selected_value if selected_value in available else (choices[0][1] if choices else None)
-    status = f"Ranbooru {len(records)} 条"
-    return gr.update(choices=choices, value=retained), status
-
-
-def _inline_ranbooru_handoff_load(handoff_id):
-    try:
-        data = _ranbooru_handoff_to_png_batch(handoff_id)
-        selected, current = _png_batch_current(data, 1)
-        return _png_batch_json(data), _png_batch_table(data), selected, current, (
-            f"已载入 Ranbooru 交接 #{handoff_id}；可直接点击批处理进行润色/扩写。"
-        )
-    except Exception as error:
-        return gr.update(), gr.update(), gr.update(), gr.update(), f"Ranbooru 载入失败：{_safe_error(error)}"
-
-
-def _load_handoff_into_generation(handoff_id):
-    record = DB.get_handoff(int(handoff_id)) if str(handoff_id or "").isdigit() else None
-    if not record:
-        return gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), "请选择一条交接记录。"
-    payload = record.get("payload") or {}
-    has_tags = record.get("source_kind") == "ranbooru" and bool(str(payload.get("tags_prompt") or "").strip())
-    preset = "NoobAI Tags" if has_tags else "Krea 2 Natural"
-    base_model = "NoobAI" if has_tags else "Krea 2"
-    workflow = _workflow_settings()
-    return (
-        payload.get("natural_prompt") or payload.get("selected_prompt") or payload.get("raw_prompt") or payload.get("prompt") or "",
-        payload.get("tags_prompt") or "",
-        preset,
-        base_model,
-        _handoff_safety(payload.get("rating", ""), workflow["safety"]),
-        f"已载入 {record.get('source_kind') or '插件'} 交接 #{record['id']}，可在“生成提示词”页继续编辑。",
-    )
-
-
-def _process_selected_handoff(handoff_id, query="", min_score=0, output_mode="全部", base_model="全部"):
-    try:
-        result = process_handoff(handoff_id)
-        message = result["status"]
-        prompt = result["prompt"]
-        system = result["system_prompt"]
-    except Exception as error:
-        message = f"处理失败：{_safe_error(error)}"
-        prompt = system = ""
-    handoff_table, handoff_choices, _ = _handoff_views(handoff_id)
-    cache_table, cache_choices = _filtered_cache_updates(query, min_score, output_mode, base_model)
-    return prompt, system, message, handoff_table, handoff_choices, cache_table, cache_choices
-
-
-def _skip_selected_handoff(handoff_id):
-    if not str(handoff_id or "").isdigit() or not DB.update_handoff(
-        int(handoff_id), "skipped", error="用户手动跳过", allowed_statuses={"pending", "error"},
-    ):
-        table, choices, _ = _handoff_views(handoff_id)
-        return "请选择有效的交接记录。", table, choices
-    table, choices, _ = _handoff_views(handoff_id)
-    return f"已跳过交接 #{handoff_id}；记录仍保留，可稍后手动重试。", table, choices
-
-
-def _clear_finished_handoffs():
-    deleted = DB.delete_handoffs({"completed", "skipped"})
-    table, choices, _ = _handoff_views()
-    return f"已清理 {deleted} 条已完成或已跳过的交接记录；失败记录仍保留。", table, choices
-
-
 def on_app_started(_, app):
     _auto_index_wildcards()
     try:
@@ -7052,6 +6760,13 @@ def on_app_started(_, app):
             safe_limit = max(1, min(int(limit or 100), 1000))
             return {"records": RESULT_DB.list_prompts(str(query or ""), safe_limit, output_mode="", base_model="")}
 
+        @app.post("/llm-prompt-studio/v1/cache/process", dependencies=api_dependencies)
+        def prompt_studio_cache_process(payload: dict[str, Any]):
+            try:
+                return _api_cache_process(payload)
+            except ValueError as error:
+                raise HTTPException(status_code=400, detail=str(error)) from error
+
         @app.post("/llm-prompt-studio/v1/queue", dependencies=api_dependencies)
         def prompt_studio_queue(payload: dict[str, Any]):
             try:
@@ -7071,52 +6786,24 @@ def on_app_started(_, app):
             _SERVER_QUEUE_WAKE.set()
             return _server_queue_snapshot(batch_id) | {"cancelled_now": cancelled}
 
-        @app.post("/llm-prompt-studio/v1/handoff", dependencies=api_dependencies)
-        def prompt_studio_handoff(payload: dict[str, Any]):
-            try:
-                return receive_handoff(payload)
-            except ValueError as error:
-                raise HTTPException(status_code=400, detail=str(error)) from error
-
-        @app.post("/llm-prompt-studio/v1/handoff/process", dependencies=api_dependencies)
-        def prompt_studio_handoff_process(payload: dict[str, Any]):
-            try:
-                return process_handoff(payload)
-            except ValueError as error:
-                raise HTTPException(status_code=400, detail=str(error)) from error
-
-        @app.get("/llm-prompt-studio/v1/handoffs", dependencies=api_dependencies)
-        def prompt_studio_handoffs(limit: int = 100):
-            try:
-                bounded_limit = max(1, min(int(limit or 100), 1000))
-            except (TypeError, ValueError, OverflowError) as error:
-                raise HTTPException(status_code=400, detail="limit 必须是 1 到 1000 的整数") from error
-            return {"records": DB.list_handoffs(bounded_limit)}
     except Exception as error:
         LOGGER.exception("API registration failed: %s", error)
     # Do not start the server-owned generation worker during WebUI startup.
     # The worker is started by _enqueue_server_queue after an explicit user
     # action, so launching webui.bat cannot consume an old pending queue.
-    try:
-        recovered_handoffs = DB.recover_stale_handoffs()
-        if recovered_handoffs:
-            LOGGER.warning("recovered %s stale Ranbooru handoff claims", recovered_handoffs)
-    except Exception as error:
-        LOGGER.warning("handoff recovery skipped: %s", error)
 
 
 def on_ui_tabs():
     llm_settings = _connection_settings()
-    handoff_settings = _handoff_inference_settings()
     workflow = _workflow_settings()
     ranbooru_link = _ranbooru_link_settings()
-    initial_records = DB.list_prompts(limit=CACHE_PAGE_SIZE)
+    initial_records = []
     initial_cache_count = DB.count_prompts()
-    initial_processed_records = _processed_result_records(limit=1000)
+    initial_processed_records = []
     initial_processed_count = RESULT_DB.count_prompts()
-    initial_handoff_table, initial_handoff_choices, initial_handoff_status = _handoff_views()
     with gr.Blocks(analytics_enabled=False, css=UI_CSS, elem_id="llm_prompt_studio", elem_classes=["lps-app-shell"]) as ui:
         gr.Markdown("## LLM 提示词工作室", elem_classes=["lps-heading", "lps-brand-heading"])
+        system_prompt_profiles = gr.State(_system_prompt_profile_snapshot(workflow))
         processed_result_queue_ids = gr.State([])
         processed_result_generation_settings = gr.Textbox(value="{}", visible=False)
         result_queue_controls = dict(ids=processed_result_queue_ids, settings=processed_result_generation_settings)
@@ -7128,7 +6815,7 @@ def on_ui_tabs():
                             label="创作要求",
                             value=_template_request(_default_template_choice()),
                             lines=4, max_lines=24,
-                            placeholder="输入画面要求，文本框会随内容增高",
+                            placeholder="描述主体、场景与风格",
                             elem_id="llm_prompt_studio_request",
                         )
                         source_tags = gr.Textbox(
@@ -7142,22 +6829,22 @@ def on_ui_tabs():
                                 value=_default_template_choice(), elem_id="llm_prompt_studio_template_choice",
                             )
                             template_button = gr.Button("套用模板", elem_id="llm_prompt_studio_template_button")
-                        with gr.Accordion("自定义快速模板", open=False, elem_classes=["lps-template-editor"]):
+                        with gr.Accordion("编辑模板", open=False, elem_classes=["lps-template-editor"]):
                             template_initial = _load_custom_template_editor(_default_template_choice())
-                            template_name = gr.Textbox(label="模板标识", value=template_initial[0], max_lines=1, placeholder="内置模板不可改名；自定义模板填写名称")
+                            template_name = gr.Textbox(label="名称", value=template_initial[0], max_lines=1, placeholder="自定义模板名称，内置名称固定")
                             template_content = gr.Textbox(label="模板内容", value=template_initial[1], lines=2, max_lines=10)
                             with gr.Row():
-                                template_preserve_fixed = gr.Checkbox(label="固定 Prompt 完全保留", value=template_initial[2])
+                                template_preserve_fixed = gr.Checkbox(label="保留固定 Prompt", value=template_initial[2])
                                 template_variation_dimensions = gr.Textbox(label="变化维度（逗号分隔）", value=template_initial[3], lines=2)
-                            template_style_rules = gr.Textbox(label="风格规则（可选）", value=template_initial[4], lines=2)
-                            template_forbidden_content = gr.Textbox(label="禁止内容（可选）", value=template_initial[5], lines=2)
+                            template_style_rules = gr.Textbox(label="风格规则", value=template_initial[4], lines=2)
+                            template_forbidden_content = gr.Textbox(label="禁止内容", value=template_initial[5], lines=2)
                             with gr.Row():
                                 template_conflict_policy = gr.Dropdown(label="冲突处理", choices=[("拒绝并重试", "reject_and_retry"), ("允许", "allow")], value=template_initial[6])
                                 template_duplicate_policy = gr.Dropdown(label="重复处理", choices=[("跳过并继续", "skip_and_continue"), ("接受", "accept")], value=template_initial[7])
                             with gr.Row():
-                                template_save = gr.Button("保存模板", variant="primary")
-                                template_default = gr.Button("设为默认模板")
-                                template_delete = gr.Button("删除所选自定义模板", variant="stop")
+                                template_save = gr.Button("保存", variant="primary")
+                                template_default = gr.Button("设为默认")
+                                template_delete = gr.Button("删除自定义模板", variant="stop")
                             template_status = gr.Markdown()
                     with gr.Column(scale=2, elem_classes=["lps-rules-column", "lps-panel"]):
                         with gr.Row():
@@ -7168,25 +6855,29 @@ def on_ui_tabs():
                             )
                             preset = gr.State(workflow["preset"])
                             base_model = gr.State(workflow["base_model"])
-                        with gr.Accordion("System Prompt 补充要求", open=False, elem_classes=["lps-preset-editor"]):
+                        with gr.Accordion("System Prompt", open=False, elem_classes=["lps-preset-editor"]):
                             system_override = gr.State(_system_prompt_override_value(workflow["preset"], workflow["system_override"], workflow["base_model"]))
-                            system_editor = gr.Textbox(label="补充要求（不能替代模型预设）", lines=5, max_lines=20,
-                                placeholder="填写与模型预设兼容的补充要求；用户内容要求会明确执行",
+                            system_editor = gr.Textbox(label="System Prompt", lines=5, max_lines=20,
+                                placeholder="当前模型的附加规则",
                                 value=_system_prompt_editor_value(workflow["preset"], workflow["system_override"], workflow["base_model"]),
                                 elem_id="llm_prompt_studio_system_override")
-                            restore_preset = gr.Button("清空补充要求", size="sm", elem_id="llm_prompt_studio_restore_preset")
+                            restore_preset = gr.Button("清空", size="sm", elem_id="llm_prompt_studio_restore_preset")
                         safety = gr.Radio(label="内容模式", choices=["SFW", "NSFW"], value=workflow["safety"], elem_id="llm_prompt_studio_safety")
                         structured_mode = gr.Dropdown(label="输出格式", choices=OUTPUT_UI_CHOICES, value=workflow["structured_mode"])
-                        with gr.Accordion("高级 Prompt 约束", open=False):
-                            nsfw_injection = gr.Textbox(label="NSFW System Prompt 注入", lines=2, value=workflow["nsfw_injection"], placeholder="仅在 NSFW 模式下生效")
-                            user_instruction = gr.Textbox(label="用户内容要求（明确执行）", lines=2, value=workflow["user_instruction"])
+                        nsfw_injection = gr.Textbox(
+                            label="NSFW System Prompt", lines=3, value=workflow["nsfw_injection"],
+                            placeholder="仅 NSFW 模式生效", render=False,
+                        )
+                        user_instruction = gr.Textbox(
+                            label="用户要求", lines=3, value=workflow["user_instruction"], render=False,
+                        )
                         region_count = gr.Number(label="区域数量", minimum=1, maximum=8, value=workflow["region_count"], precision=0, visible=workflow["structured_mode"] != "Plain Prompt", elem_id="llm_prompt_studio_region_count")
                         with gr.Accordion("标签后处理", open=False):
                             remove_bad = gr.Checkbox(label="移除不良标签", value=workflow["remove_bad"])
-                            remove_terms = gr.Textbox(label="额外排除标签 / 通配规则", value=workflow["remove_terms"])
-                            shuffle = gr.Checkbox(label="随机打乱标签", value=workflow["shuffle"])
-                            spaces = gr.Checkbox(label="将下划线转换为空格", value=workflow["spaces"])
-                            max_tags = gr.Slider(label="最大标签数（0 表示不限）", minimum=0, maximum=200, value=workflow["max_tags"], step=1)
+                            remove_terms = gr.Textbox(label="排除标签（支持通配符）", value=workflow["remove_terms"])
+                            shuffle = gr.Checkbox(label="打乱标签", value=workflow["shuffle"])
+                            spaces = gr.Checkbox(label="下划线转空格", value=workflow["spaces"])
+                            max_tags = gr.Slider(label="标签上限（0=不限）", minimum=0, maximum=200, value=workflow["max_tags"], step=1)
                         save_score = gr.Number(value=0, visible=False)
                         cache_result = gr.State(True)
                         batch_base_prompt = source_tags
@@ -7196,17 +6887,17 @@ def on_ui_tabs():
                         value="cache", elem_id="llm_prompt_studio_generation_destination", scale=3,
                     )
                     batch_generation_count = gr.Number(
-                        label="生成数量（0 = 无限）", value=1, minimum=0, maximum=200, precision=0,
+                        label="生成数量（0=无限）", value=1, minimum=0, maximum=200, precision=0,
                         elem_id="llm_prompt_studio_batch_generation_count", scale=1,
                     )
                 with gr.Accordion("批量选项", open=False):
                     batch_sources = gr.Textbox(
-                        label="逐条创作要求（可选，每行一条）", lines=2, max_lines=12,
-                        placeholder="留空则按上方创作要求和数量生成",
+                        label="创作要求列表（每行一条）", lines=2, max_lines=12,
+                        placeholder="按列表逐条生成，留空使用上方要求和数量",
                         elem_id="llm_prompt_studio_auto_loop_request",
                     )
                     batch_topic_pool = gr.Textbox(
-                        label="随机题材（创作要求留空时使用）", lines=2,
+                        label="随机题材（无创作要求时使用）", lines=2,
                         placeholder="日常生活、奇幻冒险、城市夜景",
                         elem_id="llm_prompt_studio_batch_topic_pool",
                     )
@@ -7215,15 +6906,13 @@ def on_ui_tabs():
                         batch_lock_known = gr.Checkbox(label="保留固定主体、LoRA 和权重", value=True, elem_id="llm_prompt_studio_batch_lock_known")
                         batch_sample_static = gr.Checkbox(label="静态词库抽样", value=False, elem_id="llm_prompt_studio_batch_sample_static")
                     with gr.Row():
-                        batch_skip_existing = gr.Checkbox(label="跳过已有缓存的要求", value=workflow["batch_skip_existing"])
+                        batch_skip_existing = gr.Checkbox(label="跳过已缓存的要求", value=workflow["batch_skip_existing"])
                         batch_skip_failed = gr.Checkbox(label="失败后继续", value=workflow["batch_skip_failed"])
-                    batch_preview_button = gr.Button("预览任务")
-                    batch_preview_status = gr.Markdown()
                 with gr.Row(elem_classes=["lps-primary-actions", "lps-action-bar"]):
                     generate = gr.Button("生成到缓存", variant="primary", elem_id="llm_prompt_studio_generate_button", elem_classes=["lps-primary"])
                     batch_cancel = gr.Button("停止", variant="stop", elem_id="llm_prompt_studio_generation_stop")
-                batch_status = gr.Markdown("就绪", elem_id="llm_prompt_studio_batch_status", elem_classes=["lps-status"])
-                output = gr.Textbox(label="生成的正面提示词", lines=8, max_lines=40, elem_id="llm_prompt_studio_output", elem_classes=["lps-output"])
+                batch_status = gr.Markdown("", elem_id="llm_prompt_studio_batch_status", elem_classes=["lps-status"])
+                output = gr.Textbox(label="生成结果", lines=8, max_lines=40, elem_id="llm_prompt_studio_output", elem_classes=["lps-output"])
                 system_preview = gr.Textbox(visible=False, elem_id="llm_prompt_studio_system_preview")
                 batch_task_id = gr.State(lambda: uuid.uuid4().hex)
                 batch_issue_state = gr.State([])
@@ -7239,7 +6928,7 @@ def on_ui_tabs():
                 with gr.Accordion("生图队列", open=True, visible=False, elem_id="llm_prompt_studio_generation_queue", elem_classes=["lps-result-panel"]) as generation_queue_panel:
                     with gr.Row():
                         server_queue_refresh = gr.Button("刷新进度", elem_id="llm_prompt_studio_server_queue_refresh")
-                        server_queue_cancel = gr.Button("取消等待中的生图", variant="stop", elem_id="llm_prompt_studio_server_queue_cancel")
+                        server_queue_cancel = gr.Button("取消待生图任务", variant="stop", elem_id="llm_prompt_studio_server_queue_cancel")
                     server_queue_id = gr.Textbox(visible=False, elem_id="llm_prompt_studio_server_queue_id")
                     server_queue_generation_settings = gr.Textbox(value="{}", visible=False, elem_id="llm_prompt_studio_server_queue_generation_settings")
                     server_queue_status = gr.HTML("", elem_id="llm_prompt_studio_server_queue_status", elem_classes=["lps-status"])
@@ -7280,99 +6969,64 @@ def on_ui_tabs():
             generation_cache_result = cache_result
 
             with gr.Tab("缓存", elem_id="llm_prompt_studio_library_tab") as cache_tab:
-                with gr.Accordion("导入与插件批次", open=False, elem_id="llm_prompt_studio_png_batch_tab", elem_classes=["lps-import-panel"]):
+                with gr.Accordion("插件导入", open=False, elem_id="llm_prompt_studio_png_batch_tab", elem_classes=["lps-import-panel"]):
                     with gr.Row(elem_classes=["lps-plugin-source-actions"]):
                         png_collector_pull = gr.Button(
-                            "读取 PNG Collector 当前缓存",
+                            "导入 PNG Collector Prompt",
                             elem_id="llm_prompt_studio_png_collector_pull",
                         )
-                        ranbooru_batch_button = gr.Button(
-                            "读取 Ranbooru 缓存",
+                        ranbooru_import = gr.Button(
+                            "导入 Ranbooru Prompt",
                             elem_id="llm_prompt_studio_ranbooru_batch_load",
                         )
-                    with gr.Accordion("Ranbooru 读取范围", open=False, elem_classes=["lps-source-settings"]):
+                    with gr.Accordion("Ranbooru 导入设置", open=False, elem_classes=["lps-source-settings"]):
                         ranbooru_database_path = gr.Textbox(
-                            label="Ranbooru tag_cache.db 路径", value=ranbooru_link["database_path"],
+                            label="tag_cache.db 路径", value=ranbooru_link["database_path"],
                         )
                         with gr.Row():
-                            ranbooru_detect = gr.Button("自动检测路径")
+                            ranbooru_detect = gr.Button("检测路径")
                             ranbooru_content_mode = gr.Radio(
                                 label="读取内容", choices=RANBOORU_CONTENT_CHOICES,
                                 value=ranbooru_link["content_mode"],
                             )
                             ranbooru_rating_filter = gr.Dropdown(
-                                label="内容分级筛选", choices=RANBOORU_RATING_CHOICES,
+                                label="内容分级", choices=RANBOORU_RATING_CHOICES,
                                 value=ranbooru_link["rating_filter"],
                             )
                         with gr.Row():
                             ranbooru_min_source_score = gr.Number(
-                                label="最低源评分", value=ranbooru_link["min_source_score"], precision=0,
+                                label="最低评分", value=ranbooru_link["min_source_score"], precision=0,
                             )
                             ranbooru_source_limit = gr.Number(
-                                label="最多读取源记录（0 表示安全上限 100000）", value=ranbooru_link["source_limit"], precision=0,
+                                label="读取上限（0=100000 条）", value=ranbooru_link["source_limit"], precision=0,
                             )
                         with gr.Row():
                             ranbooru_tag_output_mode = gr.Dropdown(
-                                label="Tag 数据输出预设", choices=PRESET_UI_CHOICES,
+                                label="标签输出格式", choices=PRESET_UI_CHOICES,
                                 value=ranbooru_link["tag_output_mode"],
                             )
                             ranbooru_tag_base_model = gr.Dropdown(
-                                label="Tag 数据目标底模", choices=MODEL_UI_CHOICES,
+                                label="标签目标模型", choices=MODEL_UI_CHOICES,
                                 value=ranbooru_link["tag_base_model"],
                             )
                         with gr.Row():
                             ranbooru_natural_output_mode = gr.Dropdown(
-                                label="自然语言数据输出预设", choices=PRESET_UI_CHOICES,
+                                label="自然语言输出格式", choices=PRESET_UI_CHOICES,
                                 value=ranbooru_link["natural_output_mode"],
                             )
                             ranbooru_natural_base_model = gr.Dropdown(
-                                label="自然语言数据目标底模", choices=MODEL_UI_CHOICES,
+                                label="自然语言目标模型", choices=MODEL_UI_CHOICES,
                                 value=ranbooru_link["natural_base_model"],
                             )
-                        with gr.Row(elem_classes=["lps-secondary-actions"]):
-                            ranbooru_preview_button = gr.Button("预览 Ranbooru 缓存")
-                            ranbooru_sync_button = gr.Button("同步到本插件缓存")
-                        ranbooru_status = gr.Markdown(elem_classes=["lps-status"])
-                        ranbooru_preview = gr.Dataframe(
-                            headers=["序号", "Ranbooru ID", "内容类型", "源评分", "分级", "输出预设", "目标底模", "Prompt"],
-                            datatype=["number", "str", "str", "number", "str", "str", "str", "str"],
-                            interactive=False, wrap=True, label="Ranbooru 缓存预览",
-                        )
+                    ranbooru_status = gr.Markdown(elem_classes=["lps-status"])
                     png_batch_payload = gr.Textbox(
                         value=_png_batch_json({"schema_version": PNG_BATCH_SCHEMA, "producer": {"name": "LLM Prompt Studio"}, "records": []}),
                         visible=False, elem_id="llm_prompt_studio_png_batch_payload",
                     )
-                    with gr.Row():
-                        png_batch_action = gr.Radio(label="操作", choices=ACTION_UI_CHOICES, value="Expand", elem_id="llm_prompt_studio_png_batch_action")
-                        png_batch_selection = gr.Number(label="当前序号", value=1, precision=0, elem_id="llm_prompt_studio_png_batch_selection")
-                    png_batch_current = gr.Textbox(label="当前结果", lines=5, max_lines=30, interactive=False, elem_id="llm_prompt_studio_png_batch_current")
-                    with gr.Row():
-                        png_batch_previous = gr.Button("上一条", elem_id="llm_prompt_studio_png_batch_previous")
-                        png_batch_next = gr.Button("下一条", elem_id="llm_prompt_studio_png_batch_next")
-                    png_batch_target = gr.Radio(label="写入目标", choices=[("正面 Prompt（txt2img）", "txt2img")], value="txt2img", elem_id="llm_prompt_studio_png_batch_target")
-                    with gr.Row(elem_classes=["lps-primary-actions"]):
-                        png_batch_run = gr.Button("处理批次", variant="primary", elem_id="llm_prompt_studio_png_batch_run", elem_classes=["lps-primary"])
-                        png_batch_cancel = gr.Button("停止处理", variant="stop", elem_id="llm_prompt_studio_png_batch_cancel", elem_classes=["lps-danger"])
-                    with gr.Row(elem_classes=["lps-secondary-actions"]):
-                        png_batch_write_scope = gr.Radio(
-                            label="写回范围", choices=[("当前结果", "current"), ("已选结果", "selected")],
-                            value="current", elem_id="llm_prompt_studio_png_batch_write_scope",
-                        )
-                        png_batch_append = gr.Radio(label="写入方式", choices=[("追加", "append"), ("覆盖", "replace")], value="append", elem_id="llm_prompt_studio_png_batch_append")
-                        png_batch_append_button = gr.Button("写入结果", variant="secondary", elem_id="llm_prompt_studio_png_batch_append_button")
-                        png_batch_export = gr.DownloadButton("导出结果", elem_id="llm_prompt_studio_png_batch_export")
-                    png_batch_selected = gr.CheckboxGroup(
-                        label="选择结果（写回范围为“已选结果”时生效）",
-                        choices=[], value=[], elem_id="llm_prompt_studio_png_batch_selected",
-                    )
-                    png_batch_table = gr.Dataframe(headers=["序号", "文件", "原始正向 Prompt", "状态", "LLM 结果", "错误"], datatype=["number", "str", "str", "str", "str", "str"], interactive=False, wrap=True, height=360, elem_id="llm_prompt_studio_png_batch_table", elem_classes=["lps-table"])
-                    gr.Markdown("", elem_id="llm_prompt_studio_png_batch_results")
-                    png_batch_status = gr.HTML("请选择 PNG Collector 或 Ranbooru 作为批次来源。", elem_id="llm_prompt_studio_png_batch_status", elem_classes=["lps-status"])
-                    png_batch_append_succeeded = gr.Checkbox(value=False, visible=False, elem_id="llm_prompt_studio_png_batch_append_succeeded")
-                    png_batch_cancel_id = gr.State(lambda: uuid.uuid4().hex)
+                    png_batch_status = gr.HTML("", elem_id="llm_prompt_studio_png_batch_status", elem_classes=["lps-status"])
 
                 with gr.Row(elem_classes=["lps-filter-bar"]):
-                    cache_query = gr.Textbox(label="搜索 Prompt、负面词、源标签或外部来源", scale=4)
+                    cache_query = gr.Textbox(label="搜索缓存", placeholder="Prompt、负面词、源标签或外部来源", scale=4)
                     cache_min_score = gr.Number(value=0, visible=False)
                     cache_output_filter = gr.Dropdown(label="格式", choices=["全部"] + PRESET_UI_CHOICES, value="全部", scale=2)
                     cache_model_filter = gr.Dropdown(label="目标模型", choices=["全部"] + MODEL_UI_CHOICES, value="全部", scale=2)
@@ -7384,16 +7038,17 @@ def on_ui_tabs():
                     cache_next = gr.Button("下一页")
                     cache_page = gr.Number(label="页码", value=1, minimum=1, precision=0, scale=0, min_width=100)
                 cache_status = gr.Markdown(f"缓存 {initial_cache_count} 条", elem_id="llm_prompt_studio_cache_status", elem_classes=["lps-status"])
-                selected_records = gr.Dropdown(label="选择缓存记录（支持多选）", choices=_cache_choices(initial_records), value=[], multiselect=True, visible=False)
+                selected_records = gr.Dropdown(label="缓存记录（可多选）", choices=_cache_choices(initial_records), value=[], multiselect=True, visible=False)
                 table = gr.Dataframe(
-                    value=_as_rows(initial_records), label="已缓存 Prompt",
+                    value=_as_rows(initial_records), label="缓存记录",
                     headers=["序号", "ID", "格式", "模型", "正向提示词", "来源"],
                     datatype=["number", "number", "str", "str", "str", "str"],
+                    column_widths=[80, 100, 150, 170, 540, 160],
                     interactive=False, wrap=False, height=520, elem_id="llm_prompt_studio_cache_table", elem_classes=["lps-table", "lps-table-card"],
                 )
-                with gr.Accordion("编辑 / 删除当前记录", open=True, elem_classes=["lps-editor-panel"]):
+                with gr.Accordion("当前记录", open=True, elem_classes=["lps-editor-panel"]):
                     with gr.Row():
-                        record_id = gr.Textbox(label="当前内部 ID", interactive=False)
+                        record_id = gr.Textbox(label="记录 ID", interactive=False)
                         record_output_mode = gr.Dropdown(label="格式", choices=PRESET_UI_CHOICES, value=workflow["preset"], allow_custom_value=True, visible=False)
                         record_base_model = gr.Dropdown(label="目标模型", choices=MODEL_UI_CHOICES, value=workflow["base_model"], allow_custom_value=True, visible=False)
                         record_score = gr.Number(value=0, visible=False)
@@ -7401,80 +7056,50 @@ def on_ui_tabs():
                     record_prompt = gr.Textbox(label="正向提示词", lines=6, max_lines=30, elem_classes=["lps-output"])
                     record_negative = gr.Textbox(label="负面提示词", lines=2, max_lines=4, visible=False)
                     with gr.Row():
-                        load_selected = gr.Button("载入所选单条", visible=False)
+                        load_selected = gr.Button("载入所选记录", visible=False)
                         save = gr.Button("保存当前记录", variant="primary")
                         save_as_new = gr.Button("另存为新记录")
-                        delete_selected = gr.Button("确认删除当前记录", variant="stop")
-                with gr.Accordion("批量编辑 / 删除", open=False, elem_classes=["lps-editor-panel"]):
+                        delete_selected = gr.Button("删除当前记录", variant="stop")
+                with gr.Accordion("批量管理", open=False, elem_classes=["lps-editor-panel"]):
                     with gr.Row():
-                        edit_find = gr.Textbox(label="正向 Prompt 查找（留空=全部）", placeholder="只处理命中的记录")
+                        edit_find = gr.Textbox(label="查找 Prompt", placeholder="留空匹配全部记录")
                         edit_operation = gr.Dropdown(label="修改方式", choices=list(CACHE_EDIT_OPERATIONS), value="查找替换")
                     with gr.Row():
-                        edit_value = gr.Textbox(label="正向 Prompt 替换 / 写入内容（追加时自行包含空格或逗号）")
+                        edit_value = gr.Textbox(label="写入内容", placeholder="追加时请包含空格或逗号分隔符")
                     with gr.Row():
                         edit_apply = gr.Button("批量编辑", variant="primary")
                     with gr.Row():
-                        position_spec = gr.Textbox(label="删除范围（全库序号或范围）", placeholder="1-100,205,300-320")
+                        position_spec = gr.Textbox(label="删除范围（全库序号）", placeholder="1-100,205,300-320")
                         delete_positions = gr.Button("删除", variant="stop")
-                with gr.Accordion("插件实时交接箱", open=False, elem_classes=["lps-handoff-panel"]):
-                    gr.Markdown("外部插件原始 Prompt 使用独立推理参数（默认继承主连接）。", elem_classes=["lps-status"])
-                    with gr.Row(elem_classes=["lps-model-settings-row", "lps-handoff-settings"]):
-                        handoff_temperature = gr.Number(label="交接温度", value=handoff_settings["temperature"], minimum=0, maximum=2, step=0.05)
-                        handoff_timeout = gr.Number(label="交接超时（秒）", value=handoff_settings["timeout"], minimum=5, maximum=600, precision=0)
-                        handoff_max_tokens = gr.Number(label="交接最大 Token", value=handoff_settings["max_tokens"], minimum=0, maximum=262144, precision=0)
-                        handoff_retry_count = gr.Number(label="交接重试次数", value=handoff_settings["retry_count"], minimum=0, maximum=5, precision=0)
-                        handoff_top_p = gr.Number(label="交接 Top P", value=handoff_settings["top_p"], minimum=0, maximum=1, step=0.01)
-                        handoff_top_k = gr.Number(label="交接 Top K", value=handoff_settings["top_k"], minimum=0, maximum=100000, precision=0)
-                    with gr.Row(elem_classes=["lps-model-settings-row", "lps-handoff-settings"]):
-                        handoff_thinking_enabled = gr.Checkbox(label="交接启用思考", value=handoff_settings["thinking_enabled"])
-                        handoff_thinking_budget = gr.Number(label="交接思考预算", value=handoff_settings["thinking_budget"], minimum=0, maximum=262144, precision=0)
-                        handoff_reasoning_effort = gr.Dropdown(label="交接推理强度", choices=[("默认", ""), ("低", "low"), ("中", "medium"), ("高", "high")], value=handoff_settings["reasoning_effort"])
-                        handoff_send_temperature = gr.Checkbox(label="交接发送温度", value=handoff_settings["send_temperature"])
-                    handoff_save_settings = gr.Button("保存交接推理参数")
-                    handoff_selection = gr.Dropdown(
-                        label="选择交接记录",
-                        choices=initial_handoff_choices.get("choices", []),
-                        value=initial_handoff_choices.get("value"),
-                    )
-                    with gr.Row(elem_classes=["lps-handoff-actions"]):
-                        handoff_refresh = gr.Button("刷新交接箱")
-                        handoff_load = gr.Button("载入到生成页")
-                        handoff_process = gr.Button("使用 LLM 处理并缓存", variant="primary")
-                        handoff_skip = gr.Button("跳过所选")
-                        handoff_clear_finished = gr.Button("清理已完成 / 已跳过")
-                    handoff_status = gr.Markdown(initial_handoff_status, elem_id="llm_prompt_studio_handoff_status", elem_classes=["lps-status"])
-                    handoff_table = gr.Dataframe(
-                        value=initial_handoff_table.get("value", []),
-                        headers=[
-                                "交接 ID", "状态", "尝试次数", "来源插件", "分级", "源评分",
-                                "源 Prompt", "自然语言 / 负面 Prompt", "错误", "LLM 结果",
-                        ],
-                        datatype=["number", "str", "number", "str", "str", "number", "str", "str", "str", "str"],
-                        interactive=False, wrap=True, label="实时交接、错误与跳过汇总", elem_id="llm_prompt_studio_handoff_table", elem_classes=["lps-table", "lps-table-card"],
-                    )
                 with gr.Accordion("导出缓存", open=False):
                     export_button = gr.DownloadButton("导出全部缓存", variant="primary")
 
-            with gr.Tab("处理结果库", elem_id="llm_prompt_studio_processed_results_tab", elem_classes=["lps-results-tab"]):
+            with gr.Tab("处理结果库", elem_id="llm_prompt_studio_processed_results_tab", elem_classes=["lps-results-tab"]) as processed_result_tab:
                 with gr.Row(elem_classes=["lps-form-row", "lps-filter-bar"]):
-                    processed_result_query = gr.Textbox(label="搜索处理结果", scale=4)
-                    processed_result_refresh = gr.Button("刷新结果库", variant="primary")
+                    processed_result_query = gr.Textbox(label="搜索结果", scale=4)
+                    processed_result_refresh = gr.Button("刷新", variant="primary")
+                with gr.Row(elem_classes=["lps-pagination-bar"]):
+                    processed_result_previous = gr.Button("上一页")
+                    processed_result_next = gr.Button("下一页")
+                    processed_result_page = gr.Number(label="页码", value=1, minimum=1, precision=0, scale=0, min_width=100)
                 processed_result_status = gr.Markdown(
-                    f"处理结果 {initial_processed_count} 条" + (" · 显示前 1000 条，请筛选查看其余结果" if initial_processed_count > 1000 else ""),
+                    f"处理结果 {initial_processed_count} 条 · 每页 {CACHE_PAGE_SIZE} 条",
                     elem_id="llm_prompt_studio_processed_result_status", elem_classes=["lps-status"],
                 )
                 processed_result_selection = gr.Dropdown(
-                    label="选择处理结果",
+                    label="处理结果（可多选）",
                     choices=_processed_result_choices(initial_processed_records), value=[], multiselect=True,
                     elem_id="llm_prompt_studio_processed_result_selection",
                 )
                 processed_result_table = gr.Dataframe(
                     value=_processed_result_rows(initial_processed_records),
-                    headers=["序号", "结果 ID", "格式", "模型", "处理后的 Prompt", "来源批次"],
+                    headers=["序号", "结果 ID", "格式", "模型", "处理结果", "来源批次"],
                     datatype=["number", "number", "str", "str", "str", "str"],
-                    interactive=False, wrap=True, height=520,
+                    type="array", interactive=False, wrap=False, height=520,
+                    column_widths=[80, 100, 150, 170, 540, 160],
                     elem_id="llm_prompt_studio_processed_result_table", elem_classes=["lps-table", "lps-table-card"],
                 )
+                processed_result_prompt = gr.Textbox(label="当前结果全文", lines=5, max_lines=24, interactive=False)
                 with gr.Row(elem_classes=["lps-form-row", "lps-action-bar"]):
                     processed_result_scope = gr.Radio(
                         label="使用范围", choices=[("所选结果", "selected"), ("全部筛选结果", "filtered")],
@@ -7486,8 +7111,8 @@ def on_ui_tabs():
                         elem_id="llm_prompt_studio_processed_result_enqueue")
                 with gr.Row():
                     processed_queue_refresh = gr.Button("刷新生图进度", elem_id="llm_prompt_studio_processed_queue_refresh")
-                    processed_queue_cancel = gr.Button("取消等待中的生图", elem_id="llm_prompt_studio_processed_queue_cancel")
-                with gr.Accordion("批量管理结果（编辑 / 删除）", open=False, elem_classes=["lps-settings-section"]):
+                    processed_queue_cancel = gr.Button("取消待生图任务", elem_id="llm_prompt_studio_processed_queue_cancel")
+                with gr.Accordion("批量管理", open=False, elem_classes=["lps-settings-section"]):
                     with gr.Row(elem_classes=["lps-form-row"]):
                         processed_result_manage_action = gr.Radio(
                             label="操作", choices=[("批量修改", "edit"), ("批量删除", "delete")],
@@ -7498,45 +7123,45 @@ def on_ui_tabs():
                             value="replace", elem_id="llm_prompt_studio_processed_result_manage_operation",
                         )
                     with gr.Row(elem_classes=["lps-form-row"]):
-                        processed_result_manage_find = gr.Textbox(label="正向 Prompt 查找", elem_id="llm_prompt_studio_processed_result_manage_find")
-                        processed_result_manage_value = gr.Textbox(label="正向 Prompt 替换 / 写入内容", elem_id="llm_prompt_studio_processed_result_manage_value")
-                        processed_result_manage_apply = gr.Button("执行批量管理", variant="primary", elem_id="llm_prompt_studio_processed_result_manage_apply")
+                        processed_result_manage_find = gr.Textbox(label="查找 Prompt", elem_id="llm_prompt_studio_processed_result_manage_find")
+                        processed_result_manage_value = gr.Textbox(label="写入内容", elem_id="llm_prompt_studio_processed_result_manage_value")
+                        processed_result_manage_apply = gr.Button("执行", variant="primary", elem_id="llm_prompt_studio_processed_result_manage_apply")
                 processed_result_append_payload = gr.State("")
 
             with gr.Tab("设置", elem_id="llm_prompt_studio_connection_tab", elem_classes=["lps-settings-tab"]):
-                gr.Markdown("### LLM 模型设置", elem_classes=["lps-heading"])
+                gr.Markdown("### 生成模型", elem_classes=["lps-heading"])
                 with gr.Row(elem_classes=["lps-model-settings-row", "lps-settings-primary"]):
-                    provider = gr.Dropdown(label="服务提供方", choices=PROVIDER_UI_CHOICES, value=llm_settings["provider"], scale=1)
-                    endpoint = gr.Textbox(label="模型服务地址", value=llm_settings["endpoint"], scale=2)
+                    provider = gr.Dropdown(label="服务商", choices=PROVIDER_UI_CHOICES, value=llm_settings["provider"], scale=1)
+                    endpoint = gr.Textbox(label="服务地址", value=llm_settings["endpoint"], scale=2)
                 with gr.Row(elem_classes=["lps-model-settings-row", "lps-settings-primary"]):
                     model = gr.Dropdown(
-                        label="预训练模型 / 模型 ID", choices=[llm_settings["model"]] if llm_settings["model"] else [],
+                        label="模型 ID", choices=[llm_settings["model"]] if llm_settings["model"] else [],
                         value=llm_settings["model"], allow_custom_value=True,
                         elem_id="llm_prompt_studio_model_id", scale=3,
                     )
-                    discover_models = gr.Button("发现模型", elem_id="llm_prompt_studio_discover_models", scale=1)
-                api_key = gr.Textbox(label="API Key（留空则使用已保存凭据）", type="password")
+                    discover_models = gr.Button("获取模型", elem_id="llm_prompt_studio_discover_models", scale=1)
+                api_key = gr.Textbox(label="API Key", placeholder="留空使用已保存的密钥", type="password")
                 weights_path = gr.State(llm_settings["weights_path"])
                 model_version = gr.State(llm_settings["model_version"])
                 with gr.Group(elem_classes=["lps-model-advanced", "lps-settings-section"]):
                     with gr.Row(elem_classes=["lps-model-settings-row"]):
                         temperature = gr.Number(label="温度", value=llm_settings["temperature"], minimum=0, maximum=2, step=0.05)
-                        top_p = gr.Number(label="Top P（留空用模型默认）", value=llm_settings["top_p"], minimum=0, maximum=1, step=0.05)
-                        top_k = gr.Number(label="Top K（留空用模型默认）", value=llm_settings["top_k"], minimum=0, maximum=100000, precision=0, visible=_supports_top_k(llm_settings["provider"]))
+                        top_p = gr.Number(label="Top P", info="留空使用模型默认值", value=llm_settings["top_p"], minimum=0, maximum=1, step=0.05)
+                        top_k = gr.Number(label="Top K", info="留空使用模型默认值", value=llm_settings["top_k"], minimum=0, maximum=100000, precision=0, visible=_supports_top_k(llm_settings["provider"]))
                         max_tokens = gr.Number(label="最大输出 Token", value=llm_settings["max_tokens"], minimum=0, maximum=262144, precision=0)
-                    send_temperature = gr.Checkbox(label="发送温度参数", value=llm_settings["send_temperature"])
+                    send_temperature = gr.Checkbox(label="发送温度", value=llm_settings["send_temperature"])
                 with gr.Accordion("请求与推理", open=False, elem_classes=["lps-settings-section"]):
                     with gr.Row(elem_classes=["lps-model-settings-row"]):
                         timeout = gr.Number(label="超时（秒）", value=llm_settings["timeout"], minimum=5, maximum=600, precision=0)
                         retry_count = gr.Number(label="重试次数", value=llm_settings["retry_count"], minimum=0, maximum=5, precision=0)
-                        thinking_enabled = gr.Checkbox(label="启用可选思考", value=llm_settings["thinking_enabled"])
-                        thinking_budget = gr.Number(label="思考预算（0=默认，仅适用支持的型号）", value=llm_settings["thinking_budget"], minimum=0, maximum=262144, precision=0)
+                        thinking_enabled = gr.Checkbox(label="启用思考", value=llm_settings["thinking_enabled"])
+                        thinking_budget = gr.Number(label="思考预算（0=默认）", value=llm_settings["thinking_budget"], minimum=0, maximum=262144, precision=0)
                         reasoning_effort = gr.Dropdown(label="推理强度", choices=[("默认", ""), ("低", "low"), ("中", "medium"), ("高", "high")], value=llm_settings["reasoning_effort"])
-                    gr.Markdown("思考控制取决于服务和具体型号。强制思考的型号无法关闭；不支持独立思考预算的型号请将预算设为 0，并使用推理强度或最大输出 Token 调整。")
-                    gr.Markdown("#### 独立备用连接", elem_classes=["lps-heading"])
+                    gr.Markdown("思考设置依模型支持。强制思考模型始终开启，预算不受支持时设为 0，改用推理强度或输出上限调整。")
+                    gr.Markdown("#### 备用连接", elem_classes=["lps-heading"])
                     with gr.Row(elem_classes=["lps-model-settings-row"]):
                         fallback_provider = gr.Dropdown(
-                            label="备用服务提供方", choices=[("关闭备用模型", ""), *PROVIDER_UI_CHOICES],
+                            label="备用服务商", choices=[("关闭备用模型", ""), *PROVIDER_UI_CHOICES],
                             value=llm_settings["fallback_provider"], scale=1,
                             elem_id="llm_prompt_studio_fallback_provider",
                         )
@@ -7549,49 +7174,49 @@ def on_ui_tabs():
                             label="备用模型 ID", value=llm_settings["fallback_model"],
                             elem_id="llm_prompt_studio_fallback_model", scale=3,
                         )
-                        fallback_discover_models = gr.Button("发现备用模型", scale=1, elem_id="llm_prompt_studio_fallback_discover")
+                        fallback_discover_models = gr.Button("获取备用模型", scale=1, elem_id="llm_prompt_studio_fallback_discover")
                     fallback_api_key = gr.Textbox(
-                        label="备用 API Key（留空则使用该备用服务已保存凭据）", type="password",
+                        label="备用 API Key", placeholder="留空使用该服务已保存的密钥", type="password",
                         elem_id="llm_prompt_studio_fallback_api_key",
                     )
                     with gr.Row():
                         fallback_test = gr.Button("测试备用连接", elem_id="llm_prompt_studio_fallback_test")
                         fallback_clear_credentials = gr.Button("清除备用 API Key", elem_id="llm_prompt_studio_fallback_clear")
                 transform_settings = _transform_llm_settings()
-                with gr.Accordion("转换 / 扩写 / 润色 LLM 配置", open=False, elem_classes=["lps-settings-section"]):
-                    gr.Markdown("仅用于格式转换、扩写、润色、WD14 反推处理和缓存 Prompt 处理；与上方创作生成配置完全独立。")
+                with gr.Accordion("处理模型", open=False, elem_classes=["lps-settings-section"]):
+                    gr.Markdown("独立配置，用于转换、扩展、润色、反推结果及缓存处理。")
                     with gr.Row(elem_classes=["lps-model-settings-row"]):
-                        transform_provider = gr.Dropdown(label="转换服务提供方", choices=PROVIDER_UI_CHOICES, value=transform_settings["provider"], scale=1)
-                        transform_endpoint = gr.Textbox(label="转换模型服务地址", value=transform_settings["endpoint"], scale=2)
+                        transform_provider = gr.Dropdown(label="服务商", choices=PROVIDER_UI_CHOICES, value=transform_settings["provider"], scale=1)
+                        transform_endpoint = gr.Textbox(label="服务地址", value=transform_settings["endpoint"], scale=2)
                     with gr.Row(elem_classes=["lps-model-settings-row"]):
                         transform_model = gr.Dropdown(
-                            label="转换模型 / 模型 ID", choices=[transform_settings["model"]] if transform_settings["model"] else [],
+                            label="模型 ID", choices=[transform_settings["model"]] if transform_settings["model"] else [],
                             value=transform_settings["model"], allow_custom_value=True, scale=3,
                         )
-                        transform_discover_models = gr.Button("发现转换模型", scale=1)
-                    transform_api_key = gr.Textbox(label="转换 API Key（留空则使用已保存凭据）", type="password")
+                        transform_discover_models = gr.Button("获取模型", scale=1)
+                    transform_api_key = gr.Textbox(label="API Key", placeholder="留空使用已保存的密钥", type="password")
                     with gr.Row(elem_classes=["lps-model-settings-row"]):
-                        transform_temperature = gr.Number(label="转换温度", value=transform_settings["temperature"], minimum=0, maximum=2, step=0.05)
-                        transform_top_p = gr.Number(label="转换 Top P", value=transform_settings["top_p"], minimum=0, maximum=1, step=0.01)
-                        transform_top_k = gr.Number(label="转换 Top K", value=transform_settings["top_k"], minimum=0, maximum=100000, precision=0, visible=_supports_top_k(transform_settings["provider"]))
-                        transform_max_tokens = gr.Number(label="转换最大 Token", value=transform_settings["max_tokens"], minimum=0, maximum=262144, precision=0)
+                        transform_temperature = gr.Number(label="温度", value=transform_settings["temperature"], minimum=0, maximum=2, step=0.05)
+                        transform_top_p = gr.Number(label="Top P", value=transform_settings["top_p"], minimum=0, maximum=1, step=0.01)
+                        transform_top_k = gr.Number(label="Top K", value=transform_settings["top_k"], minimum=0, maximum=100000, precision=0, visible=_supports_top_k(transform_settings["provider"]))
+                        transform_max_tokens = gr.Number(label="最大输出 Token", value=transform_settings["max_tokens"], minimum=0, maximum=262144, precision=0)
                     with gr.Row(elem_classes=["lps-model-settings-row"]):
-                        transform_timeout = gr.Number(label="转换超时（秒）", value=transform_settings["timeout"], minimum=5, maximum=600, precision=0)
-                        transform_retry_count = gr.Number(label="转换重试次数", value=transform_settings["retry_count"], minimum=0, maximum=5, precision=0)
-                        transform_thinking_enabled = gr.Checkbox(label="转换启用思考", value=transform_settings["thinking_enabled"])
-                        transform_send_temperature = gr.Checkbox(label="转换发送温度", value=transform_settings["send_temperature"])
+                        transform_timeout = gr.Number(label="超时（秒）", value=transform_settings["timeout"], minimum=5, maximum=600, precision=0)
+                        transform_retry_count = gr.Number(label="重试次数", value=transform_settings["retry_count"], minimum=0, maximum=5, precision=0)
+                        transform_thinking_enabled = gr.Checkbox(label="启用思考", value=transform_settings["thinking_enabled"])
+                        transform_send_temperature = gr.Checkbox(label="发送温度", value=transform_settings["send_temperature"])
                     with gr.Row(elem_classes=["lps-model-settings-row"]):
-                        transform_thinking_budget = gr.Number(label="转换思考预算", value=transform_settings["thinking_budget"], minimum=0, maximum=262144, precision=0)
-                        transform_reasoning_effort = gr.Dropdown(label="转换推理强度", choices=[("默认", ""), ("低", "low"), ("中", "medium"), ("高", "high")], value=transform_settings["reasoning_effort"])
+                        transform_thinking_budget = gr.Number(label="思考预算（0=默认）", value=transform_settings["thinking_budget"], minimum=0, maximum=262144, precision=0)
+                        transform_reasoning_effort = gr.Dropdown(label="推理强度", choices=[("默认", ""), ("低", "low"), ("中", "medium"), ("高", "high")], value=transform_settings["reasoning_effort"])
                     with gr.Row(elem_classes=["lps-primary-actions"]):
-                        transform_test = gr.Button("测试转换连接")
-                        transform_save = gr.Button("保存转换配置", variant="primary")
-                        transform_clear_credentials = gr.Button("清除转换 API Key")
+                        transform_test = gr.Button("测试连接")
+                        transform_save = gr.Button("保存处理配置", variant="primary")
+                        transform_clear_credentials = gr.Button("清除 API Key")
                     transform_status = gr.Markdown(_credential_status(transform_settings["provider"], transform_settings["endpoint"]), elem_classes=["lps-status"])
                 with gr.Row(elem_classes=["lps-primary-actions", "lps-action-bar"]):
                     test = gr.Button("测试连接", elem_id="llm_prompt_studio_test_connection")
                     save_connection = gr.Button("保存并应用", variant="primary")
-                    clear_credentials = gr.Button("清除已保存的 API Key")
+                    clear_credentials = gr.Button("清除 API Key")
                 test_status = gr.Markdown(
                     _credential_status(llm_settings["provider"], llm_settings["endpoint"])
                     + " " + _fallback_status(llm_settings),
@@ -7599,18 +7224,17 @@ def on_ui_tabs():
                     elem_classes=["lps-status"],
                 )
             with gr.Tab("提示词", elem_id="llm_prompt_studio_prompt_tab", elem_classes=["lps-settings-tab"]):
-                gr.Markdown("### Prompt 配置", elem_classes=["lps-heading"])
                 with gr.Row(elem_classes=["lps-template-picker"]):
                     template_choice = gr.Dropdown(
-                        label="模板提示词", choices=_template_choices(),
+                        label="模板", choices=_template_choices(),
                         value=_default_template_choice(), elem_id="llm_prompt_studio_prompt_template_choice",
                     )
-                    template_button = gr.Button("套用到创作要求", elem_id="llm_prompt_studio_prompt_template_button")
-                with gr.Accordion("编辑模板提示词", open=True, elem_classes=["lps-template-editor"]):
+                    template_button = gr.Button("套用", elem_id="llm_prompt_studio_prompt_template_button")
+                with gr.Accordion("模板内容", open=True, elem_classes=["lps-template-editor"]):
                     template_initial = _load_custom_template_editor(_default_template_choice())
-                    template_name = gr.Textbox(label="模板标识", value=template_initial[0], max_lines=1, placeholder="内置模板不可改名；自定义模板填写名称")
-                    template_content = gr.Textbox(label="模板提示词", value=template_initial[1], lines=8, max_lines=30,
-                                                  placeholder="这里写反复使用的创作要求、固定风格和输出约束")
+                    template_name = gr.Textbox(label="名称", value=template_initial[0], max_lines=1, placeholder="自定义模板名称")
+                    template_content = gr.Textbox(label="内容", value=template_initial[1], lines=8, max_lines=30,
+                                                  placeholder="创作要求、风格和输出规则")
                     with gr.Row():
                         template_preserve_fixed = gr.Checkbox(label="保留固定 Prompt", value=template_initial[2])
                     template_variation_dimensions = gr.Textbox(label="变化维度（逗号分隔）", value=template_initial[3], lines=2)
@@ -7620,11 +7244,11 @@ def on_ui_tabs():
                         template_conflict_policy = gr.Dropdown(label="冲突处理", choices=[("拒绝并重试", "reject_and_retry"), ("允许", "allow")], value=template_initial[6])
                         template_duplicate_policy = gr.Dropdown(label="重复处理", choices=[("跳过并继续", "skip_and_continue"), ("接受", "accept")], value=template_initial[7])
                     with gr.Row(elem_classes=["lps-primary-actions"]):
-                        template_save = gr.Button("保存模板", variant="primary")
-                        template_default = gr.Button("设为默认模板")
-                        template_delete = gr.Button("删除自定义模板", variant="stop")
+                        template_save = gr.Button("保存", variant="primary")
+                        template_default = gr.Button("设为默认")
+                        template_delete = gr.Button("删除", variant="stop")
                     template_status = gr.Markdown(elem_classes=["lps-status"])
-                with gr.Accordion("模型预设与 System Prompt 补充要求", open=True, elem_classes=["lps-preset-editor"]):
+                with gr.Accordion("System Prompt", open=True, elem_classes=["lps-preset-editor"]):
                     with gr.Row():
                         prompt_model_preset = gr.Dropdown(
                             label="模型预设", choices=MODEL_PRESET_UI_CHOICES,
@@ -7633,20 +7257,42 @@ def on_ui_tabs():
                         )
                     system_override = gr.State(_system_prompt_override_value(workflow["preset"], workflow["system_override"], workflow["base_model"]))
                     system_editor = gr.Textbox(
-                        label="补充要求（不能替代模型预设）", lines=16, max_lines=50,
+                        label="System Prompt", lines=6, max_lines=30,
                         value=_system_prompt_editor_value(workflow["preset"], workflow["system_override"], workflow["base_model"]),
-                        placeholder="填写与模型预设兼容的补充要求；留空使用模型预设。格式与长度由模型预设和操作决定，用户内容要求会明确执行",
+                        placeholder="模型附加规则，留空使用默认规则",
                     )
                     with gr.Row(elem_classes=["lps-primary-actions"]):
-                        system_profile_save = gr.Button("保存当前预设", variant="primary")
-                        restore_preset = gr.Button("清空补充要求")
-                    system_profile_status = gr.Markdown("各模型预设可分别保存补充要求。补充要求不能替代模型预设；用户内容要求会明确执行。", elem_classes=["lps-status"])
+                        system_profile_save = gr.Button("保存", variant="primary")
+                        restore_preset = gr.Button("清空")
+                    system_profile_status = gr.Markdown("保存后按模型恢复。", elem_classes=["lps-status"])
+                with gr.Accordion("内置提示词", open=False, elem_classes=["lps-preset-editor"]):
+                    prompt_rule_key = f"model.{workflow['preset']}"
+                    prompt_rule_choice = gr.Dropdown(
+                        label="提示词", choices=_PROMPT_RULE_CHOICES, value=prompt_rule_key,
+                        elem_id="llm_prompt_studio_prompt_rule_choice",
+                    )
+                    prompt_rule_content = gr.Textbox(
+                        label="内容", value=_prompt_rule_editor(prompt_rule_key), lines=10, max_lines=40,
+                        info="{变量} 自动填入，保存后自动恢复。",
+                        elem_id="llm_prompt_studio_prompt_rule_content",
+                    )
+                    with gr.Row(elem_classes=["lps-primary-actions"]):
+                        prompt_rule_save = gr.Button("保存", variant="primary")
+                        prompt_rule_reset = gr.Button("恢复默认")
+                    prompt_rule_status = gr.Markdown(elem_classes=["lps-status"])
+                with gr.Accordion("附加要求", open=False, elem_classes=["lps-settings-panel"]):
+                    nsfw_injection.render()
+                    user_instruction.render()
+                    prompt_requirements_save = gr.Button(
+                        "保存", variant="primary", elem_id="llm_prompt_studio_prompt_requirements_save",
+                    )
+                    prompt_requirements_status = gr.Markdown(elem_classes=["lps-status"])
                 diversity_initial = _diversity_settings()
                 with gr.Accordion("批量多样性", open=False, elem_classes=["lps-settings-panel"]):
-                    gr.Markdown("仅影响批量创作。词库条目作为可选参考，固定主体和技术标记优先。")
+                    gr.Markdown("批量创作生效，词库仅供参考。")
                     with gr.Row():
                         diversity_recipe_enabled = gr.Checkbox(
-                            label="启用词库配方", value=diversity_initial["recipe_enabled"],
+                            label="词库配方", value=diversity_initial["recipe_enabled"],
                             elem_id="llm_prompt_studio_diversity_recipe_enabled",
                         )
                         diversity_recipe_dimensions = gr.Number(
@@ -7655,7 +7301,7 @@ def on_ui_tabs():
                             elem_id="llm_prompt_studio_diversity_recipe_dimensions",
                         )
                         diversity_retry_limit = gr.Number(
-                            label="相似度重试", value=diversity_initial["retry_limit"],
+                            label="相似重试次数", value=diversity_initial["retry_limit"],
                             minimum=0, maximum=_MAX_DIVERSITY_RETRIES, precision=0,
                             elem_id="llm_prompt_studio_diversity_retry_limit",
                         )
@@ -7666,7 +7312,7 @@ def on_ui_tabs():
                         )
                     with gr.Row():
                         diversity_memory_enabled = gr.Checkbox(
-                            label="启用多样性记忆", value=diversity_initial["memory_enabled"],
+                            label="多样性记忆", value=diversity_initial["memory_enabled"],
                             elem_id="llm_prompt_studio_diversity_memory_enabled",
                         )
                         diversity_batch_temperature_floor = gr.Checkbox(
@@ -7678,7 +7324,7 @@ def on_ui_tabs():
                             elem_id="llm_prompt_studio_diversity_source_fold_duplicates",
                         )
                     with gr.Row(elem_classes=["lps-primary-actions"]):
-                        diversity_save = gr.Button("保存多样性设置", variant="primary", elem_id="llm_prompt_studio_diversity_save")
+                        diversity_save = gr.Button("保存", variant="primary", elem_id="llm_prompt_studio_diversity_save")
                         diversity_reset = gr.Button("恢复默认", elem_id="llm_prompt_studio_diversity_reset")
                         diversity_report_button = gr.Button("刷新报告", elem_id="llm_prompt_studio_diversity_report")
                     diversity_status = gr.Markdown(elem_id="llm_prompt_studio_diversity_status", elem_classes=["lps-status"])
@@ -7737,16 +7383,16 @@ def on_ui_tabs():
             with gr.Tab("更多", elem_id="llm_prompt_studio_tools_tab"):
                 with gr.Tabs(elem_id="llm_prompt_studio_tools_tabs"):
                     with gr.Tab("静态词库", elem_id="llm_prompt_studio_wildcards_tab"):
-                        wildcard_path = gr.Textbox(label="静态词库目录", value=workflow["wildcard_path"], elem_id="llm_prompt_studio_wildcard_path")
-                        wildcard_index = gr.Button("索引静态词库", elem_id="llm_prompt_studio_wildcard_index")
+                        wildcard_path = gr.Textbox(label="词库目录", value=workflow["wildcard_path"], elem_id="llm_prompt_studio_wildcard_path")
+                        wildcard_index = gr.Button("更新索引", elem_id="llm_prompt_studio_wildcard_index")
                         wildcard_status = gr.Markdown(
-                            "打开页面时自动索引。按文件夹／文件名保留分类，支持 TXT、CSV、JSON、YAML。修改文件后点击“索引静态词库”更新。",
+                            "打开页面自动索引，按目录和文件分类。支持 TXT、CSV、JSON、YAML，修改文件后点击“更新索引”。",
                             elem_id="llm_prompt_studio_wildcard_status",
                             elem_classes=["lps-status"],
                         )
                         with gr.Row():
-                            wildcard_category = gr.Dropdown(label="词库分类", choices=["全部"] + DB.wildcard_categories(), value="全部", elem_id="llm_prompt_studio_wildcard_category")
-                            wildcard_query = gr.Textbox(label="搜索已索引词条", elem_id="llm_prompt_studio_wildcard_query")
+                            wildcard_category = gr.Dropdown(label="分类", choices=["全部"] + DB.wildcard_categories(), value="全部", elem_id="llm_prompt_studio_wildcard_category")
+                            wildcard_query = gr.Textbox(label="搜索词条", elem_id="llm_prompt_studio_wildcard_query")
                         wildcard_results = gr.Dropdown(label="匹配结果", choices=[], multiselect=True, elem_id="llm_prompt_studio_wildcard_results")
                         with gr.Row():
                             wildcard_apply = gr.Button("追加到固定 Prompt", variant="primary", elem_id="llm_prompt_studio_wildcard_apply")
@@ -7759,19 +7405,19 @@ def on_ui_tabs():
                             wd_model = gr.Dropdown(label="本地模型", choices=wd_models,
                                 value=workflow["wd_model"] if workflow["wd_model"] in wd_paths else wd_default,
                                 elem_id="llm_prompt_studio_wd14_model", scale=4)
-                            wd_refresh = gr.Button("重新检测模型", scale=1, elem_id="llm_prompt_studio_wd14_model_refresh")
-                            wd_unload = gr.Button("卸载模型", scale=1)
+                            wd_refresh = gr.Button("检测模型", scale=1, elem_id="llm_prompt_studio_wd14_model_refresh")
+                            wd_unload = gr.Button("释放模型内存", scale=1)
                         wd_model_status = gr.Markdown(_wd14_model_status(wd_models), elem_id="llm_prompt_studio_wd14_model_status")
                         with gr.Accordion("下载模型", open=not bool(wd_models), elem_id="llm_prompt_studio_wd14_download_panel") as wd_download_panel:
                             with gr.Row():
                                 wd_download_choice = gr.Dropdown(label="模型", choices=[(spec["label"], key) for key, spec in MODEL_CATALOG.items()],
                                     value=None, elem_id="llm_prompt_studio_wd14_download_choice")
-                                wd_download = gr.Button("下载所选模型", variant="primary", interactive=False, elem_id="llm_prompt_studio_wd14_download")
+                                wd_download = gr.Button("下载模型", variant="primary", interactive=False, elem_id="llm_prompt_studio_wd14_download")
                             wd_download_links = gr.Markdown(elem_id="llm_prompt_studio_wd14_download_links")
-                            wd_download_directory = gr.Textbox(label="配套文件保存目录", value="", interactive=False)
-                        with gr.Accordion("其他模型位置", open=False):
+                            wd_download_directory = gr.Textbox(label="模型保存目录", value="", interactive=False)
+                        with gr.Accordion("模型路径", open=False):
                             wd_directory = gr.Textbox(label="模型目录或 ONNX 文件", value=wd_directory_value,
-                                placeholder="模型目录或 Hugging Face 缓存目录（WD14 / CL Tagger）",
+                                placeholder="模型目录、ONNX 文件或 Hugging Face 缓存目录",
                                 elem_id="llm_prompt_studio_wd14_model_directory")
                         with gr.Row():
                             wd_threshold = gr.Slider(label="标签阈值", minimum=0, maximum=1, value=workflow["wd_threshold"], step=0.01)
@@ -7782,18 +7428,18 @@ def on_ui_tabs():
                             with gr.Tab("单图"):
                                 with gr.Row():
                                     image = gr.Image(label="图片", type="pil", elem_id="llm_prompt_studio_wd14_image")
-                                    wd_tags = gr.Textbox(label="反推结果（可编辑）", lines=10, max_lines=30, elem_id="llm_prompt_studio_wd14_tags")
+                                    wd_tags = gr.Textbox(label="反推结果", lines=10, max_lines=30, elem_id="llm_prompt_studio_wd14_tags")
                                 interrogate = gr.Button("开始反推", variant="primary", elem_id="llm_prompt_studio_wd14_interrogate")
                                 wd_status = gr.Markdown(elem_id="llm_prompt_studio_wd14_status", elem_classes=["lps-status"])
                                 with gr.Row():
                                     wd_write_mode = gr.Radio(label="写入方式", choices=[("追加", "append"), ("替换", "replace")], value="append")
                                     wd_send = gr.Button("送入 txt2img", interactive=wd_native_prompt is not None, elem_id="llm_prompt_studio_wd14_send")
                                     wd_save = gr.Button("保存到缓存", elem_id="llm_prompt_studio_wd14_save")
-                                with gr.Accordion("LLM 处理（可选）", open=False):
+                                with gr.Accordion("LLM 处理", open=False):
                                     action = gr.Radio(label="操作", choices=ACTION_UI_CHOICES, value="Expand")
                                     with gr.Row():
-                                        wd_full_process = gr.Button("反推并用 LLM 处理", elem_id="llm_prompt_studio_wd14_process")
-                                        transform = gr.Button("用 LLM 处理当前结果")
+                                        wd_full_process = gr.Button("反推并处理", elem_id="llm_prompt_studio_wd14_process")
+                                        transform = gr.Button("处理当前结果")
                                     wd_llm_status = gr.Markdown()
                                 wd_raw_tags = gr.State("")
                                 wd_output_mode = gr.State("Danbooru Tags")
@@ -7811,9 +7457,9 @@ def on_ui_tabs():
                                 wd_batch_status = gr.Markdown("就绪", elem_id="llm_prompt_studio_wd14_batch_status", elem_classes=["lps-status"])
                                 wd_batch_table = gr.HTML(elem_id="llm_prompt_studio_wd14_batch_table")
                                 with gr.Row():
-                                    wd_batch_send = gr.Button("全部送入 txt2img 批量列表", interactive=wd_native_batch is not None,
+                                    wd_batch_send = gr.Button("全部送入 txt2img 批量", interactive=wd_native_batch is not None,
                                         elem_id="llm_prompt_studio_wd14_batch_send")
-                                    wd_batch_save = gr.Button("全部结果保存到缓存", elem_id="llm_prompt_studio_wd14_batch_save")
+                                    wd_batch_save = gr.Button("全部保存到缓存", elem_id="llm_prompt_studio_wd14_batch_save")
                                 wd_batch_output_status = gr.Markdown(elem_id="llm_prompt_studio_wd14_batch_output_status")
                                 wd_batch_records = gr.State([])
                                 wd_batch_id = gr.State(lambda: uuid.uuid4().hex, delete_callback=_wd14_release_batch)
@@ -7834,29 +7480,48 @@ def on_ui_tabs():
             *_INLINE_TEMPLATE_EDITORS.values(),
         ], interface=ui)
         structured_mode.change(lambda mode: gr.update(visible=_canonical_output_mode(mode) != "Plain Prompt"), inputs=structured_mode, outputs=region_count, queue=False)
-        model_preset_selector.input(
-            _prompt_profile_change, inputs=model_preset_selector,
-            outputs=[preset, base_model, system_override, system_editor, prompt_system_override, prompt_system_editor, prompt_model_preset], queue=False,
-        )
-        prompt_model_preset.input(
-            _prompt_profile_change, inputs=prompt_model_preset,
-            outputs=[preset, base_model, system_override, system_editor, prompt_system_override, prompt_system_editor, model_preset_selector], queue=False,
+        gr.on(
+            triggers=[ui.load, model_preset_selector.select, prompt_model_preset.select],
+            fn=_prompt_profile_select,
+            inputs=[model_preset_selector, prompt_model_preset, system_prompt_profiles],
+            outputs=[preset, base_model, system_override, system_editor,
+                     prompt_system_override, prompt_system_editor, model_preset_selector, prompt_model_preset,
+                     system_prompt_profiles, prompt_rule_choice, prompt_rule_content],
+            queue=False, trigger_mode="always_last", show_progress="hidden",
         )
         system_editor.input(lambda text: str(text or "").strip(), inputs=system_editor, outputs=system_override, queue=False)
         prompt_profile_save.click(
             _prompt_profile_save,
             inputs=[prompt_preset, prompt_system_editor],
-            outputs=[prompt_system_override, prompt_profile_status, prompt_system_editor, system_override, system_editor],
+            outputs=[prompt_system_override, prompt_profile_status, prompt_system_editor, system_override, system_editor, system_prompt_profiles],
         )
         generation_restore_preset.click(
             _prompt_profile_reset,
             inputs=model_preset_selector,
-            outputs=[system_override, system_editor, prompt_profile_status, prompt_system_override, prompt_system_editor],
+            outputs=[system_override, system_editor, prompt_profile_status, prompt_system_override, prompt_system_editor, system_prompt_profiles],
         )
         prompt_restore_preset.click(
             _prompt_profile_reset,
             inputs=prompt_preset,
-            outputs=[prompt_system_override, prompt_system_editor, prompt_profile_status, system_override, system_editor],
+            outputs=[prompt_system_override, prompt_system_editor, prompt_profile_status, system_override, system_editor, system_prompt_profiles],
+        )
+        prompt_rule_choice.input(
+            _prompt_rule_editor, inputs=prompt_rule_choice, outputs=prompt_rule_content,
+            queue=False, trigger_mode="always_last", show_progress="hidden",
+        )
+        prompt_rule_save.click(
+            _save_prompt_rule, inputs=[prompt_rule_choice, prompt_rule_content],
+            outputs=[prompt_rule_content, prompt_rule_status],
+        )
+        prompt_rule_reset.click(
+            _reset_prompt_rule, inputs=prompt_rule_choice,
+            outputs=[prompt_rule_content, prompt_rule_status],
+        )
+        gr.on(
+            triggers=[ui.load, prompt_requirements_save.click],
+            fn=_prompt_requirements_update, inputs=[nsfw_injection, user_instruction],
+            outputs=[nsfw_injection, user_instruction, prompt_requirements_status],
+            queue=False, trigger_mode="always_last", show_progress="hidden",
         )
         diversity_controls = [
             diversity_recipe_enabled, diversity_recipe_dimensions, diversity_retry_limit,
@@ -7876,10 +7541,6 @@ def on_ui_tabs():
         diversity_report_button.click(
             _diversity_report_markdown,
             outputs=diversity_report,
-        )
-        ui.load(
-            _load_system_prompt_profile, inputs=[preset, base_model],
-            outputs=[system_override, system_editor],
         )
         provider.change(
             _load_provider_settings, inputs=provider,
@@ -7960,39 +7621,20 @@ def on_ui_tabs():
                      transform_thinking_enabled, transform_thinking_budget, transform_reasoning_effort,
                      transform_send_temperature, transform_status],
         )
+        cache_filter_inputs = [cache_query, cache_min_score, cache_output_filter, cache_model_filter]
         png_collector_pull.click(
             fn=None,
             outputs=png_batch_status,
             js="() => window.llmPromptStudioPngBatch.loadCollectorCache()",
             queue=False,
         )
-        png_batch_payload.input(_png_batch_refresh, inputs=[png_batch_payload, png_batch_selection], outputs=[png_batch_table, png_batch_selection, png_batch_current, png_batch_status, png_batch_selected])
-        png_batch_selected.change(
-            _png_batch_set_selection,
-            inputs=[png_batch_payload, png_batch_selected],
-            outputs=[png_batch_payload, png_batch_table, png_batch_selection, png_batch_current, png_batch_status, png_batch_selected],
-        )
-        png_batch_previous.click(_png_batch_move, inputs=[png_batch_payload, png_batch_selection, gr.State(-1)], outputs=[png_batch_selection, png_batch_current])
-        png_batch_next.click(_png_batch_move, inputs=[png_batch_payload, png_batch_selection, gr.State(1)], outputs=[png_batch_selection, png_batch_current])
-        png_batch_selection.change(_png_batch_current, inputs=[png_batch_payload, png_batch_selection], outputs=[png_batch_selection, png_batch_current])
-        png_batch_run.click(
-            _png_batch_run,
-            inputs=[png_batch_payload, png_batch_action, preset, system_override, base_model, safety, nsfw_injection, user_instruction, transform_provider, transform_endpoint, transform_model, transform_api_key, transform_temperature, transform_timeout, transform_max_tokens, transform_send_temperature, remove_bad, remove_terms, shuffle, spaces, max_tags, structured_mode, region_count, gr.State("faithful"), png_batch_cancel_id],
-            outputs=[png_batch_payload, png_batch_table, png_batch_selection, png_batch_current, png_batch_status, png_batch_selected],
-        )
-        png_batch_cancel.click(_cancel_png_batch, inputs=png_batch_cancel_id, outputs=png_batch_status, queue=False)
-        png_batch_export.click(_png_batch_export_file, inputs=png_batch_payload, outputs=png_batch_export)
-        png_append_event = png_batch_append_button.click(
-            fn=None,
-            inputs=[png_batch_payload, png_batch_current, png_batch_selected, png_batch_write_scope, png_batch_target, png_batch_append],
-            outputs=[png_batch_status, png_batch_append_succeeded],
-            js="(payload, current, selected, scope, target, mode) => window.llmPromptStudioPngBatch.appendScopedToPrompt(payload, current, selected, scope, target, mode)",
-        )
-        png_append_event.then(
-            _png_batch_mark_appended,
-            inputs=[png_batch_payload, png_batch_selection, png_batch_selected, png_batch_write_scope, png_batch_append_succeeded],
-            outputs=[png_batch_payload, png_batch_table, png_batch_selection, png_batch_current, png_batch_status, png_batch_selected],
-            queue=False,
+        png_batch_payload.input(
+            _import_plugin_prompts,
+            inputs=[png_batch_payload, *cache_filter_inputs],
+            outputs=[png_batch_status, table, selected_records],
+        ).then(
+            _cache_page_update, inputs=cache_filter_inputs,
+            outputs=[table, selected_records, cache_status, cache_page],
         )
         wildcard_index.click(
             _index_wildcards,
@@ -8013,7 +7655,6 @@ def on_ui_tabs():
             outputs=[source_tags, wildcard_apply_status],
             queue=False,
         )
-        cache_filter_inputs = [cache_query, cache_min_score, cache_output_filter, cache_model_filter]
         wd_model_outputs = [wd_model, wd_model_status, wd_download_panel]
         wd_refresh.click(_wd14_model_choices, inputs=[wd_directory, wd_model], outputs=wd_model_outputs)
         wd_directory.submit(_wd14_model_choices, inputs=[wd_directory, wd_model], outputs=wd_model_outputs)
@@ -8064,49 +7705,10 @@ def on_ui_tabs():
             ranbooru_natural_output_mode, ranbooru_natural_base_model,
         ]
         ranbooru_detect.click(_detect_ranbooru_cache, outputs=[ranbooru_database_path, ranbooru_status])
-        ranbooru_preview_button.click(
-            _preview_ranbooru_link, inputs=ranbooru_inputs, outputs=[ranbooru_preview, ranbooru_status],
-        )
-        ranbooru_sync_button.click(
+        ranbooru_import.click(
             _sync_ranbooru_link,
             inputs=[*ranbooru_inputs, *cache_filter_inputs],
-            outputs=[ranbooru_status, table, selected_records],
-        )
-        ranbooru_batch_button.click(
-            _load_ranbooru_to_png_batch,
-            inputs=ranbooru_inputs,
-            outputs=[png_batch_payload, ranbooru_status],
-        ).then(
-            lambda payload: _png_batch_refresh(payload, 1), inputs=png_batch_payload,
-            outputs=[png_batch_table, png_batch_selection, png_batch_current, png_batch_status, png_batch_selected],
-        )
-        handoff_refresh.click(
-            _handoff_views, inputs=handoff_selection,
-            outputs=[handoff_table, handoff_selection, handoff_status],
-        )
-        handoff_save_settings.click(
-            _save_handoff_inference_settings,
-            inputs=[handoff_temperature, handoff_timeout, handoff_max_tokens, handoff_retry_count,
-                    handoff_thinking_enabled, handoff_thinking_budget, handoff_reasoning_effort, handoff_send_temperature,
-                    handoff_top_p, handoff_top_k],
-            outputs=handoff_status,
-        )
-        handoff_load.click(
-            _load_handoff_into_generation, inputs=handoff_selection,
-            outputs=[request, source_tags, preset, base_model, safety, handoff_status],
-        )
-        handoff_process.click(
-            _process_selected_handoff,
-            inputs=[handoff_selection, *cache_filter_inputs],
-            outputs=[output, system_preview, handoff_status, handoff_table, handoff_selection, table, selected_records],
-        )
-        handoff_skip.click(
-            _skip_selected_handoff, inputs=handoff_selection,
-            outputs=[handoff_status, handoff_table, handoff_selection],
-        )
-        handoff_clear_finished.click(
-            _clear_finished_handoffs,
-            outputs=[handoff_status, handoff_table, handoff_selection],
+            outputs=[ranbooru_status, table, selected_records, cache_status, cache_page],
         )
         page_outputs = [table, selected_records, cache_status, cache_page]
         cache_tab.select(_cache_page_update, inputs=[*cache_filter_inputs, cache_page], outputs=page_outputs)
@@ -8131,11 +7733,6 @@ def on_ui_tabs():
         delete_selected.click(_delete_records, inputs=[selected_records, *cache_filter_inputs], outputs=[cache_status, table, selected_records]).then(lambda: 1, outputs=cache_page, queue=False)
         save.click(_save_record, inputs=[record_id, record_prompt, record_negative, record_output_mode, record_base_model, record_score, record_tags, *cache_filter_inputs], outputs=[cache_status, table, selected_records]).then(lambda: 1, outputs=cache_page, queue=False)
         save_as_new.click(_save_record_as_new, inputs=[record_prompt, record_negative, record_output_mode, record_base_model, record_score, record_tags, *cache_filter_inputs], outputs=[cache_status, table, selected_records]).then(lambda: 1, outputs=cache_page, queue=False)
-        batch_preview_button.click(
-            _preview_batch_sources,
-            inputs=[batch_sources, batch_skip_existing, preset, base_model, batch_generation_count, batch_topic_pool, batch_base_prompt, batch_lock_known, batch_sample_static, request],
-            outputs=[batch_queue, batch_preview_status],
-        )
         generation_outputs = [batch_status, table, selected_records, batch_issues, batch_issue_selection, batch_issue_state, batch_queue,
                               output, server_queue_id, server_queue_status, server_queue_log]
         generate.click(
@@ -8147,7 +7744,7 @@ def on_ui_tabs():
             outputs=generation_outputs,
         )
         generation_destination.change(
-            lambda destination: (gr.update(value="生成并入队生图" if destination == "queue" else "生成到缓存"), gr.update(visible=destination == "queue")),
+            lambda destination: (gr.update(value="生成并加入生图队列" if destination == "queue" else "生成到缓存"), gr.update(visible=destination == "queue")),
             inputs=generation_destination, outputs=[generate, generation_queue_panel], queue=False,
         )
         batch_cancel.click(
@@ -8174,13 +7771,34 @@ def on_ui_tabs():
         delete_positions.click(_delete_positions, inputs=[position_spec, *cache_filter_inputs], outputs=[cache_status, table, selected_records])
         undo_delete.click(_undo_last_delete, inputs=cache_filter_inputs, outputs=[cache_status, table, selected_records])
         export_button.click(lambda: _export_cache("JSON")[1], outputs=export_button)
+        processed_result_page_outputs = [processed_result_table, processed_result_selection, processed_result_status,
+                                         processed_result_page, processed_result_prompt]
+        processed_result_tab.select(
+            _processed_result_view,
+            inputs=[processed_result_query, processed_result_page],
+            outputs=processed_result_page_outputs,
+        )
         processed_result_refresh.click(
             _processed_result_view,
-            inputs=processed_result_query,
-            outputs=[processed_result_table, processed_result_selection, processed_result_status],
+            inputs=[processed_result_query, processed_result_page],
+            outputs=processed_result_page_outputs,
         )
         processed_result_query.submit(_processed_result_view, inputs=processed_result_query,
-            outputs=[processed_result_table, processed_result_selection, processed_result_status])
+            outputs=processed_result_page_outputs)
+        processed_result_page.submit(_processed_result_view, inputs=[processed_result_query, processed_result_page],
+            outputs=processed_result_page_outputs)
+        processed_result_previous.click(
+            lambda query, page: _processed_result_view(query, (page or 1) - 1),
+            inputs=[processed_result_query, processed_result_page], outputs=processed_result_page_outputs,
+        )
+        processed_result_next.click(
+            lambda query, page: _processed_result_view(query, (page or 1) + 1),
+            inputs=[processed_result_query, processed_result_page], outputs=processed_result_page_outputs,
+        )
+        processed_result_selection.input(_processed_result_preview, inputs=processed_result_selection,
+            outputs=processed_result_prompt)
+        processed_result_table.select(_select_processed_result, inputs=processed_result_table,
+            outputs=[processed_result_selection, processed_result_prompt])
         processed_result_manage_action.change(
             lambda action: [gr.update(visible=str(action or "edit") == "edit") for _ in range(3)],
             inputs=processed_result_manage_action,
@@ -8192,8 +7810,9 @@ def on_ui_tabs():
             inputs=[processed_result_manage_action, processed_result_manage_operation,
                     processed_result_manage_find,
                     processed_result_manage_value, processed_result_selection,
-                    processed_result_query, processed_result_scope],
-            outputs=[processed_result_table, processed_result_selection, processed_result_status],
+                    processed_result_query, processed_result_scope, processed_result_page],
+            outputs=[processed_result_table, processed_result_selection, processed_result_status,
+                     processed_result_page, processed_result_prompt],
         )
         processed_result_append_event = processed_result_append.click(
             _processed_result_append,

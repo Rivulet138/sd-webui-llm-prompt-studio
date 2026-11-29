@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import tempfile
 import threading
 import unittest
+import uuid
 from unittest.mock import Mock
 
 from test_queue_regressions import ROOT, StudioDB, ui_functions
@@ -20,9 +21,9 @@ class ProcessedResultTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.db = StudioDB(Path(self.tmp.name) / "results.db")
         self.ids = [self.db.save_prompt(p) for p in ("cat red", "cat blue", "dog green")]
-        self.api = ui_functions("_processed_result_records", "_processed_result_choices", "_processed_result_rows",
+        self.api = ui_functions("_prompt_preview", "_processed_result_records", "_processed_result_choices", "_processed_result_rows",
                                 "_processed_result_view", "_processed_result_manage", "_selected_values",
-                                RESULT_DB=self.db, gr=GR, _safe_error=str)
+                                RESULT_DB=self.db, gr=GR, _safe_error=str, CACHE_PAGE_SIZE=50)
 
     def manage(self, action, selected=(), query="", scope="selected", **kwargs):
         return self.api._processed_result_manage(action, kwargs.get("operation", "append"),
@@ -30,7 +31,7 @@ class ProcessedResultTests(unittest.TestCase):
 
     def test_delete_selected_only_and_refresh_outputs(self):
         result = self.manage("delete", [str(self.ids[0])])
-        self.assertEqual(len(result), 3)
+        self.assertEqual(len(result), 5)
         self.assertIsNone(self.db.get_prompt(self.ids[0]))
         self.assertIsNotNone(self.db.get_prompt(self.ids[1]))
         self.assertEqual(len(result[0]["value"]), 2)
@@ -70,6 +71,101 @@ class ProcessedResultTests(unittest.TestCase):
             self.db.save_prompt(f"extra result {i}")
         self.manage("delete", query="extra result", scope="filtered")
         self.assertEqual(len(self.db.list_prompts(limit=None)), 3)
+
+
+class CacheProcessApiTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cache_db = StudioDB(Path(self.tmp.name) / "cache.db")
+        self.result_db = StudioDB(Path(self.tmp.name) / "processed.db")
+        self.cache_ids = [self.cache_db.save_prompt(prompt) for prompt in ("raw cat", "raw dog")]
+        self.processed_ids = [self.result_db.save_prompt("old bird")]
+        self.calls = []
+        self.connection = {"model": "saved-transform-model"}
+        self.load_connection = Mock(side_effect=lambda: dict(self.connection))
+        self.load_profile = Mock(return_value=("saved supplement", "ok"))
+        self.api = ui_functions(
+            "_cache_process_records", "_save_inline_processed_result", "_api_cache_process",
+            constants=("_CACHE_PROCESS_SOURCES", "_CACHE_PROCESS_SCOPES", "_CACHE_PROCESS_ACTIONS"),
+            DB=self.cache_db, RESULT_DB=self.result_db, uuid=uuid, _safe_error=str,
+            _INLINE_CACHE_PROCESS_LOCK=threading.Lock(),
+            _canonical_action=lambda value: value, _canonical_preset=lambda value: value,
+            _canonical_base_model=lambda value: value,
+            _workflow_settings=lambda: {"preset": "Krea 2", "base_model": "Auto"},
+            _transform_llm_settings=self.load_connection,
+            _load_system_prompt_profile=self.load_profile,
+            _resolve_preset_model=lambda preset, model: (preset, model),
+            PRESETS={"Krea 2"}, MODEL_PRESET_GUIDANCE={"Auto": ""},
+            _inline_cache_transform=self.transform,
+        )
+
+    def transform(self, source, action, preset, base_model, instruction, cancel_event, **settings):
+        self.calls.append((source, action, preset, base_model, instruction))
+        if source == "raw dog":
+            raise RuntimeError("simulated failure")
+        return f"{action}: {source}", "ok"
+
+    def test_default_processes_both_cache_databases_and_returns_prompt(self):
+        result = self.api._api_cache_process({})
+        self.assertEqual(result["total"], 3)
+        self.assertEqual(result["processed"], 2)
+        self.assertEqual(result["failed"], 1)
+        self.assertEqual(result["prompts"], ["ConvertThenPolish: raw cat", "ConvertThenPolish: old bird"])
+        self.assertEqual(result["prompt"], "ConvertThenPolish: raw cat\n\nConvertThenPolish: old bird")
+        self.assertEqual(result["results"][0]["source"], "cache")
+        self.assertEqual(result["results"][1]["source"], "processed_cache")
+        self.assertEqual(len(self.result_db.list_prompts(limit=None)), 3)
+        self.assertEqual(self.cache_db.get_prompt(self.cache_ids[0])["prompt"], "raw cat")
+        self.assertEqual(self.cache_db.get_prompt(self.cache_ids[1])["prompt"], "raw dog")
+        self.assertEqual(self.calls[0][1], "ConvertThenPolish")
+        self.load_connection.assert_called_once()
+        self.load_profile.assert_called_once_with("Krea 2", "Auto")
+
+    def test_api_processes_more_than_500_records_without_a_limit(self):
+        records = [{"id": ident, "prompt": f"cat {ident}", "_cache_source": "cache"}
+                   for ident in range(1, 502)]
+        self.api._api_cache_process.__globals__["_cache_process_records"] = Mock(return_value=records)
+        self.api._api_cache_process.__globals__["_save_inline_processed_result"] = Mock(return_value=1)
+        result = self.api._api_cache_process({})
+        self.assertEqual(result["total"], 501)
+        self.assertEqual(result["processed"], 501)
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(len(result["prompts"]), 501)
+
+    def test_api_freezes_settings_for_the_whole_request(self):
+        snapshots = []
+
+        def transform(*args, **settings):
+            snapshots.append(settings)
+            self.connection["model"] = "changed-model"
+            return "processed", "ok"
+
+        self.api._api_cache_process.__globals__["_inline_cache_transform"] = transform
+        self.api._api_cache_process({})
+        self.load_connection.assert_called_once()
+        self.assertEqual(len(snapshots), 3)
+        for settings in snapshots:
+            self.assertEqual(settings["connection_settings"]["model"], "saved-transform-model")
+            self.assertEqual(settings["system_override"], "saved supplement")
+
+    def test_selected_scope_only_processes_requested_source_record(self):
+        result = self.api._api_cache_process({
+            "source": "cache", "scope": "selected", "record_ids": [self.cache_ids[0]],
+            "action": "Polish", "preset": "Krea 2", "base_model": "Auto",
+        })
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(result["processed"], 1)
+        self.assertEqual(result["prompts"], ["Polish: raw cat"])
+        self.assertEqual(self.calls[-1][1], "Polish")
+
+    def test_invalid_scope_and_empty_selection_are_rejected(self):
+        with self.assertRaises(ValueError):
+            self.api._api_cache_process({"source": "unknown"})
+        with self.assertRaises(ValueError):
+            self.api._api_cache_process({"scope": "selected", "record_ids": []})
+        with self.assertRaises(ValueError):
+            self.api._api_cache_process({"action": "unknown"})
 
 
 class CacheInferenceTests(unittest.TestCase):
@@ -192,7 +288,7 @@ class CacheResourceTests(unittest.TestCase):
         self.api = ui_functions(
             "_inline_cache_run", "_inline_cache_resume", "_inline_cache_process_stage",
             "_inline_cache_result_rows", "_inline_cache_stage_counts", "_inline_cache_stage_message",
-            constants=("MAX_CACHE_TRANSFORM_RECORDS",), CACHE_PAGE_SIZE=50,
+            CACHE_PAGE_SIZE=50,
             _INLINE_CACHE_PROCESS_LOCK=self.lock, _PNG_BATCH_CANCEL_LOCK=threading.Lock(),
             _PNG_BATCH_CANCEL_EVENTS=self.events, _png_batch_cancel_event=lambda key: (key, self.event),
             _workflow_settings=self.load_workflow, _transform_llm_settings=self.load_connection,
@@ -270,15 +366,16 @@ class CacheResourceTests(unittest.TestCase):
         self.assertFalse(self.lock.locked())
         self.assertEqual(self.events, {})
 
-    def test_filtered_transform_is_bounded_without_silent_truncation(self):
+    def test_filtered_transform_processes_every_record_without_a_limit(self):
         records = Mock(return_value=[{"id": ident, "prompt": "one cat"} for ident in range(501)])
         self.api._inline_cache_run.__globals__["_cache_records"] = records
         result = list(self.api._inline_cache_run("全部筛选结果", None, "", "", "全部", "全部",
             "Polish", "Tags", "Auto", "", "run"))[-1]
-        self.assertEqual(records.call_args.kwargs["limit"], 501)
-        self.assertIn("500", result[-1])
-        self.transform.assert_not_called()
-        self.assertFalse(result[0].get("tasks"))
+        self.assertIsNone(records.call_args.kwargs["limit"])
+        self.assertEqual(self.transform.call_count, 501)
+        self.assertEqual(len(result[0]["tasks"]), 501)
+        self.assertEqual(len(result[0]["items"]), 501)
+        self.assertTrue(result[0]["complete"])
 
 
 class CachePagingTests(unittest.TestCase):
@@ -316,7 +413,7 @@ class UIEventContractTests(unittest.TestCase):
                     and isinstance(n.func.value, ast.Name) and n.func.value.id == owner and n.func.attr == method)
 
     def test_bulk_management_and_parameter_save_callback_arity(self):
-        for owner, inputs, outputs in (("processed_result_manage_apply", 7, 3), ("cache_save", 10, 1)):
+        for owner, inputs, outputs in (("processed_result_manage_apply", 8, 5), ("cache_save", 10, 1)):
             with self.subTest(owner=owner):
                 call = self.event(owner)
                 args = {kw.arg: kw.value for kw in call.keywords}

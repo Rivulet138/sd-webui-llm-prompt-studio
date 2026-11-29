@@ -16,7 +16,7 @@
     function nativeClaimSuffix(token) {
         const normalized = String(token || "").trim().toLowerCase();
         if (!/^[0-9a-f]{32}$/.test(normalized)) {
-            throw new Error("后端返回了无效的缓存上下文 token");
+            throw new Error("后端缓存上下文 token 无效");
         }
         const bits = [...normalized]
             .map((char) => Number.parseInt(char, 16).toString(2).padStart(4, "0"))
@@ -234,7 +234,7 @@
         try {
             const response = await window.fetch(url, fetchOptions);
             if (response.status === 401 || response.status === 403) {
-                throw new Error(`Studio API 认证失败 (HTTP ${response.status})，请先在当前页面完成登录或检查 --api-auth 配置`);
+                throw new Error(`Studio API 认证失败（HTTP ${response.status}），请登录当前页面或检查 --api-auth`);
             }
             // Keep the deadline and external abort listener through body parsing.
             const result = consumeResponse ? await consumeResponse(response) : response;
@@ -354,7 +354,7 @@
         const tone = kind === "success" ? "success" : kind === "error" ? "error" : "warning";
         const run = linkedRuns[normalizedSlot];
         if (run && !run.cancelled) {
-            detail = ["累计完成 " + run.completed + " 张图", detail].filter(Boolean).join(" · ");
+            detail = ["已完成 " + run.completed + " 张图", detail].filter(Boolean).join(" · ");
         }
         host.innerHTML = `<div class="lps-status lps-status--${tone}" role="status" aria-live="polite"><strong>${escapeHtml(headline)}</strong>${detail ? `<span>${escapeHtml(detail)}</span>` : ""}</div>`;
     }
@@ -556,7 +556,7 @@
             const logChanged = currentLog !== beforeLog;
             const statusCompleted = currentStatus !== beforeStatus && SUCCESS_PATTERN.test(currentStatus);
             if (!sawBusy && !taskId && !statusCompleted && !logChanged && launchBudget.expired()) {
-                throw new Error(`${tab} Forge 未启动生图任务，请检查 Forge 队列或页面状态`);
+                throw new Error(`${tab} Forge 生图未启动，请检查队列或页面状态`);
             }
             if (!busy && (sawBusy || statusCompleted || (launchObserved && logChanged))) {
                 const failure = [currentStatus, logChanged ? currentLog : ""]
@@ -664,7 +664,7 @@
         const generatedText = String(generated || "").trim();
         if (mode === "replace") return generatedText;
         if (mode === "marker" && !base.includes(String(marker || "{{LLM}}").trim() || "{{LLM}}")) {
-            throw new Error("当前 Prompt 中没有插入标记，请添加标记或更换写入方式");
+            throw new Error("Prompt 缺少插入标记，请添加标记或更换写入方式");
         }
         const delta = removePromptOverlap(base, generated);
         if (!delta) return base;
@@ -705,7 +705,7 @@
     async function requestPromptApi(run, path, payload) {
         assertActive(run);
         if (typeof window.fetch !== "function") throw new Error("浏览器不支持 Fetch，无法调用 LLM 服务");
-        if (run.abortController) throw new Error("LLM Studio 当前已有生成任务");
+        if (run.abortController) throw new Error("工作室已有生成任务");
         const controller = typeof window.AbortController === "function" ? new window.AbortController() : null;
         const requestId = path === "inline-generate" ? createId("inline-request") : "";
         const requestPayload = requestId ? { ...(payload || {}), request_id: requestId } : (payload || {});
@@ -808,7 +808,7 @@
             run.forgeLaunching = typeof afterClick === "function";
             const keepAliveReady = enablePluginKeepAlive();
             if (document.hidden && !keepAliveReady && !forgeKeepAliveEnabled()) {
-                throw new Error("Forge 未启用后台继续生成，请开启 keep_alive 后刷新页面");
+            throw new Error("Forge 后台生成未启用，请开启 keep_alive 并刷新页面");
             }
             // Consume this bypass only for the native click that is about to
             // be dispatched. Keep it after the hidden-page guard so a failed
@@ -858,8 +858,8 @@
                 }
                 if (launchBudget.expired()) {
                     throw new Error(run.native
-                        ? `${tab} Forge 提交等待超时（${launchTimeoutMs / 1000} 秒），缓存注入未执行；请检查 Forge 队列或输入处理错误`
-                        : `${tab} Forge 未启动生图任务，请检查 Forge 队列或页面状态`);
+                        ? `${tab} Forge 提交超时（${launchTimeoutMs / 1000} 秒），缓存未注入；请检查队列或输入处理错误`
+                        : `${tab} Forge 生图未启动，请检查队列或页面状态`);
                 }
                 await wait(run.native ? 250 : 25);
                 taskId = currentForgeTaskId(tab);
@@ -977,7 +977,7 @@
                 assertActive(run);
                 if (!isRejectedPrompt(error) || (run.scope !== "linked" && attempt >= 1)) throw error;
                 const delay = promptRetryDelay(attempt);
-                renderInline(config.slot, "warning", "当前 Prompt 未通过校验，已丢弃并自动生成下一条",
+                renderInline(config.slot, "warning", "Prompt 校验失败，已丢弃并自动重试",
                     `${String(error?.message || error)}；${delay / 1000} 秒后重试（第 ${attempt + 1} 次）`);
                 // First-round generation and prefetch share this promise, including its retry delay.
                 await wait(delay);
@@ -1026,6 +1026,7 @@
     function nativeCacheUiState(slot) {
         return nativeCacheUi[slot] ||= {
             attempted: false, loading: null, snapshot: null, bound: new WeakSet(), applied: new Map(),
+            controls: new Map(),
             edited: new Set(), pendingEdits: new Set(), values: {}, observed: {}, manualCursors: {},
             saveTimer: null, saveChain: Promise.resolve(), savedConfig: "",
         };
@@ -1073,7 +1074,7 @@
             choice.dispatchEvent(new Event("mousedown", { bubbles: true, cancelable: true }));
             choice.click();
             await wait(0);
-        } else {
+        } else if (element.value !== String(value ?? "")) {
             setValue(inlineId(slot, field), value);
         }
         return true;
@@ -1117,7 +1118,7 @@
                 if (fetched && ui.edited.size) scheduleNativeCacheSave(slot);
                 return ui.snapshot;
             } catch (error) {
-                renderInline(slot, "error", "缓存设置恢复失败", String(error?.message || error) + ' · 请刷新页面，或修改设置后重试');
+                renderInline(slot, "error", "缓存设置恢复失败", String(error?.message || error) + ' · 请刷新页面或修改设置重试');
                 throw error;
             } finally {
                 ui.loading = null;
@@ -1153,7 +1154,7 @@
                 ui.savedConfig = serialized;
                 ui.snapshot.config = config;
             }).catch(error => {
-                renderInline(slot, "error", "缓存设置保存失败", String(error?.message || error) + ' · 本页设置仍有效，请检查连接并修改设置重试');
+                renderInline(slot, "error", "缓存设置保存失败", String(error?.message || error) + ' · 本页设置有效，请检查连接后修改设置重试');
             });
         }, 250);
     }
@@ -1162,10 +1163,17 @@
         for (const slot of slots) {
             const ui = nativeCacheUiState(slot);
             let mounted = false;
+            let needsRestore = !ui.attempted;
             for (const field of [...NATIVE_CACHE_CONFIG_FIELDS, "cache_cursor"]) {
                 const host = find(inlineId(slot, field));
-                if (!host || !input(inlineId(slot, field))) continue;
+                const element = input(inlineId(slot, field));
+                if (!host || !element) continue;
                 mounted = true;
+                const prior = ui.controls.get(field);
+                if (prior?.host !== host || prior.element !== element) {
+                    ui.controls.set(field, { host, element });
+                    needsRestore = true;
+                }
                 if (ui.bound.has(host)) continue;
                 ui.bound.add(host);
                 if (field !== "cache_cursor") ui.observed[field] = nativeCacheSetting(slot, field);
@@ -1203,7 +1211,9 @@
                     });
                 }
             }
-            if (mounted && (!ui.attempted || ui.snapshot)) {
+            if (mounted && needsRestore && (!ui.attempted || ui.snapshot)) {
+                // Unrelated DOM updates must not retry the same failed restore
+                // and render another error, which would trigger another UI update.
                 // New controls can appear after the current async pass already
                 // visited their field. Reconcile once more before going idle.
                 if (ui.loading) ui.restorePending = true;
@@ -1232,7 +1242,7 @@
         if (!nativeCacheEnabled(slot)) return null;
         const source = normalizeChoiceValue(componentValue(inlineId(slot, "source"), "cache"));
         if (source !== "cache" && source !== "processed_cache") {
-            throw new Error("启用缓存 Prompt 注入时，请选择原始缓存库或处理结果库");
+            throw new Error("缓存注入来源请选择原始缓存库或处理结果库");
         }
         return inlineConfig(slot, {
             source,
@@ -1294,7 +1304,7 @@
         run.nativeContextToken = token;
         if (!token || nextCursor == null || actualAfterId == null || count !== totalImages
             || !data.cache_state?.config || !data.cache_state?.cursors) {
-            throw new Error("后端未准备完整的缓存生图上下文，未启动本次生图");
+            throw new Error("后端缓存生图上下文不完整，本次生图未启动");
         }
         const claimSuffix = nativeClaimSuffix(token);
         // Preparation returns the authoritative state; preserve local config
@@ -1364,7 +1374,7 @@
         const run = linkedRuns[normalizedSlot];
         if (!run) return;
         cancelRun(run, { interruptForge });
-        renderInline(normalizedSlot, "warning", "缓存生图已停止", "正在保存已经完成的图片");
+        renderInline(normalizedSlot, "warning", "缓存生图已停止", "正在保存已完成图片");
         if (!run.busy) finishLinkedRun(run);
     }
 
@@ -1406,7 +1416,7 @@
         if (activeRun?.busy && !activeRun.cancelled) {
             if (!activeRun.pendingNativeClick) {
                 activeRun.pendingNativeClick = true;
-                renderInline(slot, "warning", "当前 Forge 生图完成后继续读取缓存", "已记住下一次原生 Generate");
+                renderInline(slot, "warning", "本轮 Forge 生图完成后读取缓存", "下次 Generate 已排队");
             }
             return;
         }
@@ -1423,7 +1433,7 @@
         if (isForgeBusy(slot, run)) {
             run.pendingNativeClick = true;
             scheduleNativeRetry(slot, generate, run);
-            renderInline(slot, "warning", "正在等待当前 Forge 生图完成", "已记住下一次原生 Generate，空闲后自动继续");
+            renderInline(slot, "warning", "等待本轮 Forge 生图完成", "下次 Generate 已排队，空闲后继续");
             return;
         }
         run.cancelled = false;
@@ -1437,18 +1447,18 @@
         }
         let injected = false;
         try {
-            renderInline(slot, "warning", "正在准备缓存生图", "即将交给 Forge 处理");
+            renderInline(slot, "warning", "正在准备缓存生图", "准备后提交 Forge");
             await requestNativeCacheContext(config, run);
             assertActive(run);
             run.activeCacheCursor = run.pendingCacheCursor;
             run.activeCacheSource = run.pendingCacheSource;
             validateNativeForgeScript(slot);
-            renderInline(slot, "warning", "缓存已准备，等待 Forge 提交", "Forge 正在收集输入，提交后才推进插件游标");
+            renderInline(slot, "warning", "缓存就绪，等待 Forge 提交", "正在收集输入，提交后推进缓存游标");
             await runForgeGeneration(slot, run, generate, () => {
                 injected = true;
                 commitInlineCacheCursor(run);
                 restoreNativeCacheClaim(run);
-                renderInline(slot, "success", "缓存 Prompt 已注入", "插件游标已推进，Forge 正在处理");
+                renderInline(slot, "success", "缓存 Prompt 已注入", "缓存游标已推进，Forge 正在处理");
             });
         } catch (error) {
             const message = String(error?.message || error);
@@ -1457,7 +1467,7 @@
                 slot,
                 injected ? "warning" : "error",
                 injected ? "缓存 Prompt 已注入，Forge 启动失败" : "缓存 Prompt 注入未执行",
-                injected ? `${message} · 插件游标已推进` : message,
+                injected ? `${message} · 缓存游标已推进` : message,
             );
             discardPendingInlineCache(run);
         } finally {
@@ -1505,7 +1515,7 @@
                 const run = linkedRuns[slot];
                 if (!run?.native || !run.forgeLaunching) {
                     if (nativeCacheEnabled(slot)) {
-                        throw new Error("缓存注入尚未准备，请使用 Generate 按钮提交生图");
+                        throw new Error("缓存注入未就绪，请点击 Generate 生图");
                     }
                     return original.apply(this, args);
                 }
@@ -1516,7 +1526,7 @@
                     if (!run.nativeClaimSuffix || typeof args[index] !== "string"
                         || stripStaleNativeClaim(args[index]) !== stripStaleNativeClaim(run.nativeClaimPrompt)
                         || run.promptEdited) {
-                        throw new Error("正面 Prompt 在准备缓存时发生变化，请重新生成");
+                        throw new Error("准备缓存时正面 Prompt 已更改，请重新生成");
                     }
                     const result = original.apply(this, args);
                     if (!Array.isArray(result) || typeof result[index] !== "string") {
@@ -1550,7 +1560,7 @@
                         slot,
                         toggle.checked ? "success" : "warning",
                         toggle.checked ? "缓存 Prompt 注入已启用" : "缓存 Prompt 注入已关闭",
-                        toggle.checked ? "Forge 原生 Generate 将按图片数量读取缓存" : "Forge 原生 Generate 保持原行为",
+                        toggle.checked ? "Forge Generate 按图片数量读取缓存" : "Forge Generate 使用原生流程",
                     );
                 });
             }
@@ -1573,19 +1583,19 @@
     async function runInlineDestination(config, run, original) {
         // The inline cache action only stores prompts. Browser generation is
         // handled by the native Generate interceptor below.
-        if (config.destination !== "cache") throw new Error("未知的 Prompt 去向");
-        if (config.source !== "llm") throw new Error("仅存缓存请使用 LLM 自动生成来源");
+        if (config.destination !== "cache") throw new Error("Prompt 去向无效");
+        if (config.source !== "llm") throw new Error("仅存缓存时，来源请选择 LLM 自动生成");
         const prompts = [];
         config.fixedPrompt = original;
         for (let index = 0; index < config.count; index += 1) {
             assertActive(run);
-            renderInline(run.slot, "warning", run.unlimited ? "无限 · 正在准备下一条 Prompt" : `正在准备 Prompt ${index + 1} / ${config.count}`,
+            renderInline(run.slot, "warning", run.unlimited ? "无限 · 准备下一条 Prompt" : `准备 Prompt ${index + 1} / ${config.count}`,
                 `已完成 ${run.unlimited ? run.completed : prompts.length} 条`);
             const prompt = await getInlinePromptWithRetry(config, run);
             assertActive(run);
             prompts.push(prompt);
         }
-        const message = `已完成 ${prompts.length} 条 Prompt，已保存到缓存；未启动生图`;
+        const message = `${prompts.length} 条 Prompt 已存入缓存；未启动生图`;
         renderInline(run.slot, "success", message);
         return message;
     }
@@ -1596,7 +1606,7 @@
         // Forge snapshots all current native controls; do not serialize a
         // partial settings list or create a Studio server queue job here.
         const run = beginInlineRun(slot, slot);
-        if (!run) return "当前内嵌面板已有任务正在运行";
+        if (!run) return "当前面板已有任务运行中";
         run.cacheCursorOverride = config.cacheCursor;
         try {
             const original = promptValue(slot);
@@ -1616,7 +1626,7 @@
             const prompt = await getInlinePromptWithRetry(config, run);
             assertActive(run);
             if (promptValue(slot) !== original) {
-                throw new Error("正面 Prompt 已被修改，本次结果未写入，请重试");
+                throw new Error("正面 Prompt 已更改，结果未写入，请重试");
             }
             const next = composeInlinePrompt(original, prompt, config);
             setValue(`${slot}_prompt`, next);
@@ -1627,7 +1637,7 @@
             return message;
         } catch (error) {
             const message = String(error?.message || error);
-            renderInline(slot, message === "已取消" ? "warning" : "error", "内嵌 Prompt 操作已停止",
+            renderInline(slot, message === "已取消" ? "warning" : "error", "当前面板 Prompt 已停止",
                 run.unlimited ? `无限 · 已完成 ${run.completed} 条 · ${message}` : message);
             return message;
         } finally {
@@ -1639,13 +1649,13 @@
         const normalizedSlot = slot === "img2img" ? "img2img" : "txt2img";
         const run = inlineRuns[normalizedSlot];
         const linked = linkedRuns[normalizedSlot];
-        if (!run && !linked) return "当前没有该面板的 Prompt 任务";
+        if (!run && !linked) return "当前面板没有 Prompt 任务";
         if (run) {
             cancelRun(run, { interruptForge: true });
         }
         if (linked) {
             stopLinkedRun(normalizedSlot, true);
-            return "缓存生图已停止 · 正在保存已经完成的图片";
+            return "缓存生图已停止 · 正在保存已完成图片";
         }
         renderInline(normalizedSlot, "warning", "Prompt 任务已停止", run?.unlimited ? `无限 · 已完成 ${run.completed} 条` : "");
         return "Prompt 任务已停止";
@@ -1701,55 +1711,15 @@
 
 
 
-    function navigateStudioTab(tabId) {
-        const scope = root();
-        const host = scope.querySelector(`#${tabId}`) || scope.querySelector(`#tab_${tabId}`);
-        const panelId = host?.id || `tab_${tabId}`;
-        const button = scope.querySelector(`[role="tab"][aria-controls="${panelId}"]`)
-            || scope.querySelector(`[role="tab"][aria-controls="${tabId}"]`)
-            || scope.querySelector(`#${tabId}_button`)
-            || scope.querySelector(`#tab_${tabId}-button`);
-        if (button) {
-            button.click();
-            return true;
-        }
-        return false;
-    }
-
-    function findButtonByText(text) {
-        const wanted = String(text || "").trim();
-        if (!wanted) return null;
-        return Array.from(root().querySelectorAll("button")).find((button) => button.textContent.trim() === wanted) || null;
-    }
-
-    function openAccordionByLabel(label) {
-        const wanted = String(label || "").trim();
-        const summary = Array.from(root().querySelectorAll("details > summary")).find((node) => node.textContent.includes(wanted));
-        if (!summary) return false;
-        const details = summary.closest("details");
-        if (details && !details.open) summary.click();
-        return true;
-    }
-
-    function focusHandoff() {
-        navigateStudioTab("llm_prompt_studio_library_tab");
-        window.setTimeout(() => {
-            openAccordionByLabel("Ranbooru 实时交接箱");
-            findButtonByText("刷新交接箱")?.click();
-            find("llm_prompt_studio_handoff_table")?.scrollIntoView({ behavior: "smooth", block: "center" });
-        }, 0);
-        return true;
-    }
-
     function serverQueueRowsHtml(rows) {
-        if (!rows.length) return '<div class="lps-auto-loop-empty">暂无服务端队列记录。</div>';
+        if (!rows.length) return '<div class="lps-auto-loop-empty">暂无服务端队列记录</div>';
         const limit = 100;
         const firstPending = rows.length > limit
             ? rows.findIndex(row => !["completed", "error", "cancelled", "expired"].includes(row.status)) : 0;
         const start = firstPending < 0 ? Math.max(0, rows.length - limit) : firstPending;
         const visible = rows.slice(start, start + limit);
         const summary = rows.length > limit
-            ? `<div class="lps-auto-loop-empty">显示第 ${start + 1}–${start + visible.length} 条，共 ${rows.length} 条</div>` : "";
+            ? `<div class="lps-auto-loop-empty">第 ${start + 1}–${start + visible.length} 条 / 共 ${rows.length} 条</div>` : "";
         return summary + visible.map((row) =>
             `<div class="lps-server-queue-row"><span>${escapeHtml(row.position)}</span><b>${escapeHtml(row.status)}</b><small>${escapeHtml(row.error || "")}</small></div>`
         ).join("");
@@ -1779,6 +1749,7 @@
     async function watchServerQueue(batchId) {
         const id = String(batchId || "").trim();
         if (!id) return "尚未提交服务端任务";
+        if (serverQueueWatchers.has(id)) return "服务端队列监控中";
         // These watchers share one Studio log; replacing the view does not cancel queued jobs.
         for (const prior of serverQueueWatchers.values()) prior.cancelled = true;
         serverQueueWatchers.clear();
@@ -1802,7 +1773,7 @@
                 const total = Object.values(counts).reduce((sum, value) => sum + Number(value || 0), 0);
                 const finished = Number(counts.completed || 0) + Number(counts.error || 0)
                     + Number(counts.cancelled || 0) + Number(counts.expired || 0);
-                if (total && finished >= total) break;
+                if (!total || finished >= total) break;
             } catch (error) {
                 if (watcher.cancelled) break;
                 const statusHost = find("llm_prompt_studio_server_queue_status");
@@ -1830,13 +1801,10 @@
         installNativeSubmitBridges();
         for (const slot of ["txt2img", "img2img"]) {
             const prior = nativeUiBindings[slot];
-            if (prior && prior.every(({ host, control }) => host.isConnected && control.isConnected
+            if (prior && prior.every(({ host, control }) => host?.isConnected && control?.isConnected
                 && (host === control || host.contains(control)))) continue;
             // An unmounted panel needs just one sentinel lookup until it appears.
             if (!prior && !find(inlineId(slot, "cache_enabled"))) continue;
-            installForgeInterruptHandlers([slot]);
-            installNativeGenerateInterceptors([slot]);
-            installNativeCacheState([slot]);
             const ids = [`${slot}_generate`, `${slot}_interrupt`,
                 ...[...NATIVE_CACHE_CONFIG_FIELDS, "cache_cursor"].map(field => inlineId(slot, field))];
             const bindings = ids.map((id, index) => {
@@ -1846,7 +1814,14 @@
                     : host?.querySelector("textarea, input, select");
                 return { host, control };
             });
-            nativeUiBindings[slot] = bindings.every(({ host, control }) => host && control) ? bindings : null;
+            // Marker and cursor controls mount only when their mode needs them.
+            // Cache absent controls too, and detect when they mount or are replaced.
+            if (prior && bindings.every(({ host, control }, index) =>
+                host === prior[index].host && control === prior[index].control)) continue;
+            nativeUiBindings[slot] = bindings;
+            installForgeInterruptHandlers([slot]);
+            installNativeGenerateInterceptors([slot]);
+            installNativeCacheState([slot]);
         }
     }
 
@@ -1857,8 +1832,6 @@
         cancelInline,
         syncCacheCursor,
         watchServerQueue,
-        navigate: navigateStudioTab,
-        focusHandoff,
         readTxt2imgSettings,
     };
 })();

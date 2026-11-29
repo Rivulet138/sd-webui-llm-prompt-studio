@@ -76,7 +76,7 @@
 #llm_prompt_studio .lps-template-picker > :first-child { flex: 1 1 18rem; }
 #llm_prompt_studio .lps-template-picker > button { flex: 0 0 auto; min-width: 7rem; }
 #llm_prompt_studio :is(button, input, textarea, [role="tab"]):focus-visible { outline: 2px solid var(--primary-500, #3b82f6) !important; outline-offset: 2px; }
-#llm_prompt_studio_cache_table, #llm_prompt_studio_handoff_table { overflow-x: auto; }
+#llm_prompt_studio_cache_table { overflow-x: auto; }
 @media (prefers-reduced-motion: reduce) { #llm_prompt_studio *, #llm_prompt_studio *::before, #llm_prompt_studio *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; } }
 #llm_prompt_studio_auto_loop_dispatch,
 .lps-auto-loop-dispatch {
@@ -179,35 +179,22 @@
 #llm_prompt_studio_png_batch_current textarea { min-height: 7rem; max-height: 20rem; font-size: 1.04rem; }
 #llm_prompt_studio_main_tabs .lps-status { font-size: 1rem; }
 
-/* Stable row height prevents Gradio's virtual table from jumping while scrolling. */
-:is(#llm_prompt_studio_cache_table, .lps-cache-table) { overflow-anchor: none; }
-:is(#llm_prompt_studio_cache_table, .lps-cache-table) table { table-layout: fixed; width: 100%; }
-:is(#llm_prompt_studio_cache_table, .lps-cache-table) :is(th, td) {
+/* Gradio owns column sizing and virtual row heights. */
+:is(#llm_prompt_studio_cache_table, #llm_prompt_studio_processed_result_table, .lps-cache-table) { overflow-anchor: none; }
+:is(#llm_prompt_studio_cache_table, #llm_prompt_studio_processed_result_table, .lps-cache-table) .cell-wrap {
     white-space: nowrap !important; overflow: hidden; text-overflow: ellipsis;
-    padding: .55rem .5rem; font-size: 1rem; line-height: 1.5;
 }
-:is(#llm_prompt_studio_cache_table, .lps-cache-table) td { height: 3rem; max-height: 3rem; }
-:is(#llm_prompt_studio_cache_table, .lps-cache-table) .cell-wrap {
-    padding: 0 .3rem !important; min-height: 1.6rem; line-height: 1.6rem;
+:is(#llm_prompt_studio_cache_table, #llm_prompt_studio_processed_result_table, .lps-cache-table) .cell-wrap > span {
+    display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-:is(#llm_prompt_studio_cache_table, .lps-cache-table) td .cell-wrap {
-    max-height: 1.6rem; overflow: hidden; text-overflow: ellipsis; display: block;
+:is(#llm_prompt_studio_cache_table, #llm_prompt_studio_processed_result_table, .lps-cache-table) table.table {
+    overscroll-behavior: contain; overflow-anchor: none;
 }
-:is(#llm_prompt_studio_cache_table, .lps-cache-table) :is(th, td):nth-child(-n+2) { width: 3.5rem; }
-:is(#llm_prompt_studio_cache_table, .lps-cache-table) :is(th, td):nth-child(3),
-:is(#llm_prompt_studio_cache_table, .lps-cache-table) :is(th, td):nth-child(4) { width: 8rem; }
-:is(#llm_prompt_studio_cache_table, .lps-cache-table) :is(th, td):last-child { width: 7rem; }
-/* The positive prompt takes all remaining width, instead of competing with duplicate summaries. */
-:is(#llm_prompt_studio_cache_table, .lps-cache-table) :is(table.table, .table-wrap) {
-    scrollbar-gutter: stable; overscroll-behavior: contain; overflow-anchor: none;
-}
-.lps-inline-cache .lps-result-table :is(th, td):nth-child(3) { width: auto; }
 @media (max-width: 760px) {
     #llm_prompt_studio_main_tabs { padding: .2rem; }
     #llm_prompt_studio_main_tabs .lps-main-workbench { flex-direction: column; }
     #llm_prompt_studio_main_tabs .lps-main-workbench > :is(.lps-source-column, .lps-rules-column) { flex: 1 1 auto !important; width: 100%; }
     #llm_prompt_studio_png_batch_tab :is(#llm_prompt_studio_png_collector_pull, #llm_prompt_studio_ranbooru_batch_load) { flex-basis: 100%; width: 100%; }
-    :is(#llm_prompt_studio_cache_table, .lps-cache-table) table { min-width: 680px; }
 }
 
 /* Product UI refresh. These rules only change presentation; component IDs,
@@ -449,39 +436,11 @@
     color: color-mix(in srgb, var(--lps-danger) 78%, var(--lps-ink));
 }
 
-#llm_prompt_studio .lps-handoff-panel {
-    margin-top: .9rem;
-    border: 1px solid color-mix(in srgb, var(--lps-accent) 30%, var(--lps-border));
-    border-radius: 9px;
-    background: color-mix(in srgb, var(--lps-accent) 3%, var(--lps-surface));
-}
-
-#llm_prompt_studio .lps-handoff-settings {
-    gap: .55rem;
-    margin: .65rem 0;
-    padding: .65rem;
-    border: 1px solid var(--lps-border);
-    border-radius: 7px;
-    background: var(--lps-surface-soft);
-}
-
-#llm_prompt_studio .lps-handoff-actions {
-    flex-wrap: wrap;
-    gap: .5rem;
-    margin: .65rem 0;
-}
-
-#llm_prompt_studio .lps-handoff-actions button {
-    min-height: 2.35rem;
-}
-
 #llm_prompt_studio .lps-table-card {
     margin: .75rem 0;
     border: 1px solid var(--lps-border);
     border-radius: 8px;
     background: var(--lps-surface);
-    overflow-x: auto;
-    overflow-y: hidden;
 }
 
 #llm_prompt_studio .lps-table-card table thead th {

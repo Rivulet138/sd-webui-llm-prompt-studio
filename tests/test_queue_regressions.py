@@ -421,32 +421,6 @@ class ServerQueueSettingsTests(unittest.TestCase):
         self.assertIsNone(snapshot["top_k"])
         self.assertEqual(snapshot["thinking_budget"], 0)
 
-    def handoff_api(self):
-        db = Mock()
-        db.save_handoff.return_value = 17
-        legacy = Mock(return_value={"legacy": True})
-        return ui_functions("_normalize_generic_handoff", "receive_handoff", DB=db, receive_ranbooru_handoff=legacy), db, legacy
-
-    def test_explicit_generic_schema(self):
-        api, db, legacy = self.handoff_api()
-        result = api.receive_handoff({"schema": "prompt_studio.handoff.v1", "source_kind": "collector", "prompt": "one cat"})
-        self.assertEqual(result["handoff_id"], 17)
-        legacy.assert_not_called()
-        self.assertEqual(db.save_handoff.call_args.args[0]["raw_prompt"], "one cat")
-
-    def test_invalid_explicit_schema_cannot_fall_back_to_legacy(self):
-        api, db, legacy = self.handoff_api()
-        with self.assertRaises(ValueError):
-            api.receive_handoff({"schema": "unknown.v2", "source_kind": "collector", "selected_prompt": "one cat"})
-        legacy.assert_not_called()
-        db.save_handoff.assert_not_called()
-
-    def test_legacy_handoff_remains_compatible(self):
-        api, db, legacy = self.handoff_api()
-        payload = {"ranbooru_id": "7", "tags_prompt": "one cat"}
-        self.assertEqual(api.receive_handoff(payload), {"legacy": True})
-        legacy.assert_called_once_with(payload, "send")
-        db.save_handoff.assert_not_called()
 
 
 class NativeCacheContextTests(unittest.TestCase):

@@ -11,7 +11,7 @@
 - **静态词库**：索引 TXT、CSV、JSON、YAML，按目录和文件分类，搜索并追加词条或用于批次抽样。
 - **图片反推**：WD14 / CL Tagger 单图和文件夹批量识别，可编辑结果并送入缓存、Forge 或 LLM。
 - **Forge 生图**：服务端生图队列，以及 txt2img 缓存注入。
-- **外部交接**：支持 PNG Prompt Collector、Ranbooru Forge Neo 和 HTTP Prompt 接口。
+- **插件导入**：支持 PNG Prompt Collector 和 Ranbooru Forge Neo。
 
 ## 安装
 
@@ -64,23 +64,6 @@ git -C extensions clone https://github.com/Rivulet138/sd-webui-llm-prompt-studio
 - [提示词规则与模板参考](docs/PROMPTS_REFERENCE_CN.md)
 - [开发与测试说明](docs/DEVELOPMENT.md)
 - [更新记录](CHANGELOG.md)
-
-## 外部 Prompt 交接
-
-```http
-POST /llm-prompt-studio/v1/handoff
-Content-Type: application/json
-```
-
-```json
-{
-  "schema": "prompt_studio.handoff.v1",
-  "source_kind": "example",
-  "source_ref": "record-001",
-  "prompt": "1girl, standing, ...",
-  "metadata": {}
-}
-```
 
 ## 更新
 
