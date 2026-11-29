@@ -13,6 +13,24 @@
 - **Forge 生图**：服务端生图队列，以及 txt2img 缓存注入。
 - **插件导入**：支持 PNG Prompt Collector 和 Ranbooru Forge Neo。
 
+## 界面预览
+
+### 工作室生成页
+
+![工作室生成页，包含创作要求、固定 Prompt、模型预设和批量生成选项](docs/images/studio-generation.png)
+
+### 内置提示词编辑
+
+![提示词页中的模型规则编辑器，支持保存和恢复默认](docs/images/studio-prompt-rules.png)
+
+### txt2img 自动生成
+
+![txt2img 面板中的 LLM 自动生成、快速模板和缓存注入设置](docs/images/txt2img-generation.png)
+
+### txt2img 处理结果库注入
+
+![txt2img 面板选择处理结果库，按读取位置注入缓存 Prompt](docs/images/txt2img-processed-cache.png)
+
 ## 安装
 
 在 Forge「扩展 → 从网址安装」中填写：
