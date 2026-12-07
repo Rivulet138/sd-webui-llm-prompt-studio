@@ -103,10 +103,10 @@ def _bounded_setting(value, default, lower, upper, cast):
 
 
 DEFAULT_LLM_SETTINGS = {
-    "provider": "OpenAI Compatible",
-    "endpoint": "http://127.0.0.1:1234/v1",
+    "provider": "",
+    "endpoint": "",
     "model": "",
-    "temperature": 1.2,
+    "temperature": 1.0,
     "top_p": None,
     "top_k": None,
     "timeout": 90,
@@ -321,7 +321,9 @@ OUTPUT_UI_CHOICES = [
     ("Regional JSON", "Regional JSON"),
     ("Regional Markdown", "Regional Markdown"),
 ]
-PROVIDER_UI_CHOICES = [(profile["ui_label"], provider) for provider, profile in PROVIDER_PROFILES.items()]
+PROVIDER_UI_CHOICES = [("请选择服务商", ""), *[
+    (profile["ui_label"], provider) for provider, profile in PROVIDER_PROFILES.items()
+]]
 OUTPUT_VALUE_ALIASES = {label: value for label, value in OUTPUT_UI_CHOICES}
 PROVIDER_VALUE_ALIASES = {label: value for label, value in PROVIDER_UI_CHOICES}
 ACTION_UI_CHOICES = [
@@ -1866,10 +1868,10 @@ def _connection_store() -> dict[str, Any]:
             for provider, values in stored["providers"].items()
             if _canonical_provider(provider) in PROVIDER_PROFILES and isinstance(values, dict)
         }
-        active_provider = _canonical_provider(stored.get("active_provider") or DEFAULT_LLM_SETTINGS["provider"])
+        active_provider = _canonical_provider(stored.get("active_provider"))
         normalized = {
             "version": stored_version,
-            "active_provider": active_provider if active_provider in PROVIDER_PROFILES else DEFAULT_LLM_SETTINGS["provider"],
+            "active_provider": active_provider if active_provider in PROVIDER_PROFILES else "",
             "providers": providers,
         }
         if normalized != stored:
@@ -1878,9 +1880,9 @@ def _connection_store() -> dict[str, Any]:
         return normalized
     legacy = DB.get_setting("llm_connection", {}) or {}
     if isinstance(legacy, dict) and legacy:
-        provider = _canonical_provider(legacy.get("provider") or DEFAULT_LLM_SETTINGS["provider"])
+        provider = _canonical_provider(legacy.get("provider"))
         if provider not in PROVIDER_PROFILES:
-            provider = DEFAULT_LLM_SETTINGS["provider"]
+            provider = ""
         migrated = {
             key: legacy[key]
             for key in (
@@ -1897,16 +1899,16 @@ def _connection_store() -> dict[str, Any]:
         DB.set_setting("llm_connections_v2", stored)
         DB.delete_setting("llm_connection")
         return stored
-    provider = DEFAULT_LLM_SETTINGS["provider"]
+    provider = ""
     return {"version": 2, "active_provider": provider, "providers": {}}
 
 
 def _connection_settings(provider: str | None = None) -> dict[str, Any]:
     store = _connection_store()
-    provider = _canonical_provider(provider or store.get("active_provider") or DEFAULT_LLM_SETTINGS["provider"])
+    provider = _canonical_provider(store.get("active_provider") if provider is None else provider)
     if provider not in PROVIDER_PROFILES:
-        provider = DEFAULT_LLM_SETTINGS["provider"]
-    profile = get_provider_profile(provider)
+        provider = ""
+    profile = get_provider_profile(provider) if provider else {}
     saved = store.get("providers", {}).get(provider, {})
     if not isinstance(saved, dict):
         saved = {}
@@ -1964,14 +1966,14 @@ def _connection_settings(provider: str | None = None) -> dict[str, Any]:
         )
     return {
         "provider": provider,
-        "endpoint": str(saved.get("endpoint") or profile["default_endpoint"]),
+        "endpoint": str(saved.get("endpoint") or (profile.get("default_endpoint", "") if provider else "")),
         "model": str(saved.get("model") or ""),
         "temperature": temperature,
         "top_p": saved.get("top_p"),
         "top_k": saved.get("top_k"),
         "timeout": timeout,
         "max_tokens": max_tokens,
-        "send_temperature": _coerce_bool(saved.get("send_temperature"), profile["send_temperature"]),
+        "send_temperature": _coerce_bool(saved.get("send_temperature"), profile.get("send_temperature", True)),
         "retry_count": retry_count,
         "thinking_enabled": thinking_enabled,
         "thinking_budget": thinking_budget,
@@ -2021,7 +2023,7 @@ def _transform_llm_settings() -> dict[str, Any]:
     provider = _canonical_provider(saved.get("provider") or base["provider"])
     if provider not in PROVIDER_PROFILES:
         provider = base["provider"]
-    profile = get_provider_profile(provider)
+    profile = get_provider_profile(provider) if provider else {}
 
     def bounded(name, default, low, high, cast):
         try:
@@ -2035,7 +2037,7 @@ def _transform_llm_settings() -> dict[str, Any]:
         sampling = {"top_p": 0.9, "top_k": None}
     return {
         "provider": provider,
-        "endpoint": str(saved.get("endpoint") or profile["default_endpoint"]),
+        "endpoint": str(saved.get("endpoint") or profile.get("default_endpoint", "")),
         "model": str(saved.get("model") or ""),
         "temperature": bounded("temperature", 1.0, 0.0, 2.0, float),
         "top_p": sampling.get("top_p"), "top_k": sampling.get("top_k"),
@@ -2055,10 +2057,10 @@ def _save_transform_llm_settings(
     send_temperature, retry_count, thinking_enabled=False, thinking_budget=0,
     reasoning_effort="", top_p=None, top_k=None,
 ):
-    provider = _canonical_provider(provider or DEFAULT_LLM_SETTINGS["provider"])
+    provider = _canonical_provider(provider)
     try:
         if provider not in PROVIDER_PROFILES:
-            raise ValueError("不支持的 Provider")
+            raise ValueError("请先选择服务商")
         endpoint = validate_endpoint(endpoint)
         model = str(model or "").strip()
         if not model:
@@ -2099,6 +2101,11 @@ def _load_transform_provider_settings(provider):
         settings["provider"] = provider
         settings["endpoint"] = str(saved.get("endpoint") if same_provider else get_provider_profile(provider)["default_endpoint"])
         settings["model"] = str(saved.get("model") if same_provider else "")
+    else:
+        settings = dict(settings)
+        settings["provider"] = ""
+        settings["endpoint"] = ""
+        settings["model"] = ""
     choices = [settings["model"]] if settings["model"] else []
     return (
         settings["endpoint"], gr.update(choices=choices, value=settings["model"]),
@@ -2169,6 +2176,9 @@ def _save_processed_cache_inference_settings(
 
 
 def _credential_status(provider: str, endpoint: str) -> str:
+    provider = _canonical_provider(provider)
+    if provider not in PROVIDER_PROFILES:
+        return "请先选择服务商。"
     if CREDENTIALS.has_matching(provider, endpoint):
         return "当前服务密钥已保存，API Key 可留空。"
     if get_provider_profile(provider).get("requires_api_key"):
@@ -3168,9 +3178,9 @@ def _save_llm_settings(
     top_p=None, top_k=None,
     fallback_provider=None, fallback_endpoint="", fallback_api_key="",
 ):
-    provider = _canonical_provider(provider or DEFAULT_LLM_SETTINGS["provider"])
+    provider = _canonical_provider(provider)
     if provider not in PROVIDER_PROFILES:
-        return ("保存失败：不支持的 Provider。", gr.update(), gr.update(), gr.update(),
+        return ("保存失败：请先选择服务商。", gr.update(), gr.update(), gr.update(),
                 gr.update(), gr.update(), gr.update(), gr.update())
     try:
         endpoint = validate_endpoint(endpoint)
@@ -4710,14 +4720,17 @@ def _custom_templates() -> dict[str, dict[str, Any]]:
 
 
 def _template_choices():
-    return [*BUILTIN_TEMPLATE_CHOICES, *[(name, f"custom:{name}") for name in _custom_templates()]]
+    return [("留空（不使用模板）", ""), *BUILTIN_TEMPLATE_CHOICES,
+            *[(name, f"custom:{name}") for name in _custom_templates()]]
 
 
 def _template_request(template_name):
-    key = str(template_name or "general")
+    key = str(template_name or "").strip()
+    if not key:
+        return ""
     record = (_builtin_templates().get(key) if key in _builtin_templates()
               else _custom_templates().get(key[7:], {}) if key.startswith("custom:")
-              else _builtin_templates()["general"])
+              else {})
     content = str(record.get("content", "")).strip()
     if not content:
         return ""
@@ -4737,6 +4750,16 @@ def _template_request(template_name):
             and record.get("duplicate_policy") == "skip_and_continue"):
         return content
     return content + "\n\nTEMPLATE RULES:\n" + "\n".join(rendered)
+
+
+def _request_with_template(request, template_name="", template_enabled=False):
+    request = str(request or "").strip()
+    if not _coerce_bool(template_enabled, False):
+        return request
+    content = _template_request(template_name)
+    if content and content not in request:
+        return f"{request}\n\n{content}".strip()
+    return request
 
 
 def _native_cache_database(source: str) -> StudioDB:
@@ -5039,18 +5062,18 @@ def _native_cache_release(token: str, commit: bool = False) -> dict[str, Any]:
 
 
 def _set_default_template(template_name):
-    key = str(template_name or "general").strip()
-    valid = {value for _, value in BUILTIN_TEMPLATE_CHOICES} | {f"custom:{name}" for name in _custom_templates()}
+    key = str(template_name or "").strip()
+    valid = {""} | {value for _, value in BUILTIN_TEMPLATE_CHOICES} | {f"custom:{name}" for name in _custom_templates()}
     if key not in valid:
-        key = "general"
+        key = ""
     DB.set_setting(DEFAULT_TEMPLATE_SETTING, key)
-    return f"默认模板已设为：{key}"
+    return f"默认模板已设为：{key or '留空'}"
 
 
 def _default_template_choice():
-    key = str(DB.get_setting(DEFAULT_TEMPLATE_SETTING, "general") or "general")
-    valid = {value for _, value in BUILTIN_TEMPLATE_CHOICES} | {f"custom:{name}" for name in _custom_templates()}
-    return key if key in valid else "general"
+    key = str(DB.get_setting(DEFAULT_TEMPLATE_SETTING, "") or "")
+    valid = {""} | {value for _, value in BUILTIN_TEMPLATE_CHOICES} | {f"custom:{name}" for name in _custom_templates()}
+    return key if key in valid else ""
 
 
 def _save_custom_template(name, content, preserve_fixed_prompt=True,
@@ -5101,12 +5124,12 @@ def _delete_custom_template(template_name):
     name = key[7:]
     templates = _custom_templates()
     if name not in templates:
-        return ("找不到要删除的自定义模板。", *(_template_dropdown_update(value="general") for _ in range(1 + len(_INLINE_TEMPLATE_COMPONENTS))))
+        return ("找不到要删除的自定义模板。", *(_template_dropdown_update(value="") for _ in range(1 + len(_INLINE_TEMPLATE_COMPONENTS))))
     del templates[name]
     DB.set_setting(CUSTOM_TEMPLATES_SETTING, templates)
-    if DB.get_setting(DEFAULT_TEMPLATE_SETTING, "general") == key:
-        DB.set_setting(DEFAULT_TEMPLATE_SETTING, "general")
-    return (f"模板“{name}”已删除。", *(_template_dropdown_update(value="general") for _ in range(1 + len(_INLINE_TEMPLATE_COMPONENTS))))
+    if DB.get_setting(DEFAULT_TEMPLATE_SETTING, "") == key:
+        DB.set_setting(DEFAULT_TEMPLATE_SETTING, "")
+    return (f"模板“{name}”已删除。", *(_template_dropdown_update(value="") for _ in range(1 + len(_INLINE_TEMPLATE_COMPONENTS))))
 
 
 def _template_dropdown_update(value=None):

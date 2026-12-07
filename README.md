@@ -49,7 +49,7 @@ git -C extensions clone https://github.com/Rivulet138/sd-webui-llm-prompt-studio
 
 ## 快速开始
 
-1. 打开「设置」，选择服务并填写地址、模型 ID 和 API Key，测试后保存。
+1. 打开「设置」，选择服务商并填写地址、模型 ID 和 API Key，测试后点击「保存并应用」。首次打开时服务商和地址为空，生成模型与处理模型的温度默认均为 `1.0`。保存会同时记住服务商、API Key 和该模型的其他参数，API Key 按服务商与地址安全保存。
 2. 打开「生成」，填写创作要求，选择输出预设并生成到缓存或生图队列。
 3. 在「缓存」查找和管理 Prompt，在 txt2img 的「缓存处理」面板执行转换、润色和扩写，并到「处理结果库」查看结果。
 4. 在 txt2img 面板选择缓存来源、批次数量和 Prompt 写入方式，再点击 Forge 的 Generate。

@@ -10,9 +10,102 @@ from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from prompt_studio_core import LLMRequestError, StudioDB
+from prompt_studio_core import (
+    CredentialStore, LLMRequestError, PROVIDER_PROFILES, StudioDB,
+    get_provider_profile, normalize_sampling, validate_endpoint,
+)
 from prompt_studio_generation import run_llm_generation
 from test_queue_regressions import ui_functions
+
+
+class LLMSettingsPersistenceTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.database_path = self.root / "settings.db"
+        self.db = StudioDB(self.database_path)
+        self.credentials = CredentialStore(self.root / "credentials.json")
+        self.api = ui_functions(
+            "_coerce_bool", "_canonical_provider", "_connection_store",
+            "_connection_settings", "_transform_llm_settings", "_credential_status",
+            "_save_llm_settings",
+            "_save_transform_llm_settings",
+            constants=("DEFAULT_LLM_SETTINGS", "LLM_CONNECTION_SETTINGS_VERSION",
+                       "TRANSFORM_LLM_SETTINGS_KEY", "TRANSFORM_LLM_SETTINGS_VERSION"),
+            DB=self.db, CREDENTIALS=self.credentials, PROVIDER_PROFILES=PROVIDER_PROFILES,
+            PROVIDER_VALUE_ALIASES={}, get_provider_profile=get_provider_profile,
+            validate_endpoint=validate_endpoint, normalize_sampling=normalize_sampling,
+            _safe_error=str, gr=SimpleNamespace(update=lambda **values: values),
+        )
+
+    def test_fresh_generation_and_transform_profiles_are_blank_with_temperature_one(self):
+        generation = self.api._connection_settings()
+        processing = self.api._transform_llm_settings()
+
+        self.assertEqual((generation["provider"], generation["endpoint"]), ("", ""))
+        self.assertEqual(generation["temperature"], 1.0)
+        self.assertEqual((processing["provider"], processing["endpoint"]), ("", ""))
+        self.assertEqual(processing["temperature"], 1.0)
+        self.assertEqual(self.api._credential_status("", ""), "请先选择服务商。")
+
+    def test_save_and_apply_persists_provider_parameters_and_matching_api_key(self):
+        result = self.api._save_llm_settings(
+            "DeepSeek", "https://api.deepseek.com", "deepseek-chat", "secret-key",
+            "", "", "", 1.0, 90, 4096, True, 2,
+            False, 0, "", 0.85, None, "", "", "",
+        )
+
+        self.assertIn("生成配置已保存", result[0])
+        reopened = StudioDB(self.database_path)
+        stored = reopened.get_setting("llm_connections_v2")
+        self.assertEqual(stored["active_provider"], "DeepSeek")
+        self.assertEqual(stored["providers"]["DeepSeek"]["model"], "deepseek-chat")
+        self.assertEqual(stored["providers"]["DeepSeek"]["temperature"], 1.0)
+        self.assertEqual(stored["providers"]["DeepSeek"]["top_p"], 0.85)
+        self.assertEqual(
+            CredentialStore(self.credentials.path).resolve(
+                "", "DeepSeek", "https://api.deepseek.com",
+            ),
+            "secret-key",
+        )
+
+    def test_saved_custom_temperatures_survive_reload(self):
+        self.db.set_setting("llm_connections_v2", {
+            "version": 7,
+            "active_provider": "DeepSeek",
+            "providers": {"DeepSeek": {
+                "endpoint": "https://api.deepseek.com", "model": "deepseek-chat",
+                "temperature": 0.35,
+            }},
+        })
+        self.db.set_setting("transform_llm_settings_v1", {
+            "provider": "DeepSeek", "endpoint": "https://api.deepseek.com",
+            "model": "deepseek-chat", "temperature": 0.55,
+        })
+
+        self.assertEqual(self.api._connection_settings()["temperature"], 0.35)
+        self.assertEqual(self.api._transform_llm_settings()["temperature"], 0.55)
+
+    def test_transform_save_persists_provider_parameters_and_matching_api_key(self):
+        result = self.api._save_transform_llm_settings(
+            "DeepSeek", "https://api.deepseek.com", "deepseek-chat", "processing-key",
+            1.0, 90, 4096, True, 2, False, 0, "", 0.85, None,
+        )
+
+        self.assertIn("处理配置已保存", result)
+        reopened = StudioDB(self.database_path)
+        stored = reopened.get_setting("transform_llm_settings_v1")
+        self.assertEqual(stored["provider"], "DeepSeek")
+        self.assertEqual(stored["model"], "deepseek-chat")
+        self.assertEqual(stored["temperature"], 1.0)
+        self.assertEqual(stored["top_p"], 0.85)
+        self.assertEqual(
+            CredentialStore(self.credentials.path).resolve(
+                "", "DeepSeek", "https://api.deepseek.com",
+            ),
+            "processing-key",
+        )
 
 
 class TemplateDimensionTests(unittest.TestCase):
