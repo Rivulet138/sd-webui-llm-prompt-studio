@@ -1,18 +1,23 @@
 """Standalone UI settings regressions with temporary stores and fake providers."""
-from pathlib import Path
 import random
 import sys
 import tempfile
 import threading
-from types import SimpleNamespace
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from prompt_studio_core import (
-    CredentialStore, LLMRequestError, PROVIDER_PROFILES, StudioDB,
-    get_provider_profile, normalize_sampling, validate_endpoint,
+    PROVIDER_PROFILES,
+    CredentialStore,
+    LLMRequestError,
+    StudioDB,
+    get_provider_profile,
+    normalize_sampling,
+    validate_endpoint,
 )
 from prompt_studio_generation import run_llm_generation
 from test_queue_regressions import ui_functions
