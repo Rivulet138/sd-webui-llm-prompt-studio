@@ -2736,7 +2736,7 @@ def _batch_generate(
                 _BATCH_CANCEL.clear()
         _BATCH_LOCK.release()
         raise
-    pending, inserted, duplicates, score_updates, skipped, failed, request_count = [], 0, 0, 0, 0, 0, 0
+    pending, inserted, duplicates, skipped, failed, request_count = [], 0, 0, 0, 0, 0
     batch_history = []
     used_lenses: set[str] = set()
     used_recipe_terms: set[str] = set()
@@ -2766,6 +2766,13 @@ def _batch_generate(
             return gr.update(), gr.update()
         return _filtered_cache_updates(query, min_score, filter_output_mode, filter_base_model)
 
+    def issue_summary():
+        if not issues:
+            return ""
+        return "\n\n问题汇总\n\n" + "\n\n".join(
+            f"第 {item['index']} 项：{item['reason']}" for item in issues
+        )
+
     def set_result(index, prompt, state):
         if continuous:
             row = [index, source, str(prompt or ""), state]
@@ -2778,13 +2785,12 @@ def _batch_generate(
             result_rows[index - 1] = [index, sources[index - 1], str(prompt or ""), state]
 
     def flush_pending():
-        nonlocal inserted, duplicates, score_updates
+        nonlocal inserted, duplicates
         if not pending:
             return
         stats = DB.save_prompts_batch(pending, dedupe=False, trust_score_metadata=True)
         inserted += stats["inserted"]
         duplicates += stats["duplicates"]
-        score_updates += stats.get("updated", 0)
         pending.clear()
 
     try:
@@ -2804,7 +2810,7 @@ def _batch_generate(
                 flush_pending()
                 table, choices = cache_updates()
                 yield _batch_output(
-                    f"任务已取消：处理 {index - 1}/{total_label}，新增 {inserted}，重复 {duplicates}，跳过 {skipped}，失败 {failed}",
+                    f"任务已取消：处理 {index - 1}/{total_label}，新增 {inserted}，重复 {duplicates}，跳过 {skipped}，失败 {failed}" + issue_summary(),
                     table, choices, issues, result_rows=result_rows,
                 )
                 return
@@ -2858,7 +2864,7 @@ def _batch_generate(
                 flush_pending()
                 table, choices = cache_updates()
                 yield _batch_output(
-                    f"任务已取消：完成 {index - 1}/{total_label}，新增 {inserted}，重复 {duplicates}，跳过 {skipped}，失败 {failed}",
+                    f"任务已取消：完成 {index - 1}/{total_label}，新增 {inserted}，重复 {duplicates}，跳过 {skipped}，失败 {failed}" + issue_summary(),
                     table, choices, issues, result_rows=result_rows,
                 )
                 return
@@ -2891,21 +2897,21 @@ def _batch_generate(
                     flush_pending()
                     table, choices = cache_updates()
                     yield _batch_output(
-                        f"批量任务因错误停止：处理 {index}/{total_label}，新增 {inserted}，重复 {duplicates}，跳过 {skipped}，失败 {failed}",
+                        f"批量任务因错误停止：处理 {index}/{total_label}，新增 {inserted}，重复 {duplicates}，跳过 {skipped}，失败 {failed}" + issue_summary(),
                         table, choices, issues, result_rows=result_rows,
                     )
                     return
             if pending or continuous or index == len(sources):
                 flush_pending()
                 yield _batch_output(
-                    f"进度 {index}/{total_label}：LLM 请求 {request_count}，新增 {inserted}，重复 {duplicates}，评分更新 {score_updates}，跳过 {skipped}，失败 {failed}" + (f"；最近状态：{last_status}" if last_status and not generated else ""),
+                    f"进度 {index}/{total_label}：LLM 请求 {request_count}，新增 {inserted}，重复 {duplicates}，跳过 {skipped}，失败 {failed}" + issue_summary(),
                     gr.update(), gr.update(), issues, result_rows=result_rows,
                 )
                 if continuous and not generated:
                     _BATCH_CANCEL.wait(0.5)
         table, choices = cache_updates()
         yield _batch_output(
-            f"批量任务完成：LLM 请求 {request_count}，新增 {inserted}，重复 {duplicates}，评分更新 {score_updates}，跳过 {skipped}，失败 {failed}；问题汇总 {len(issues)} 条",
+            f"批量任务完成：LLM 请求 {request_count}，新增 {inserted}，重复 {duplicates}，跳过 {skipped}，失败 {failed}" + issue_summary(),
             table, choices, issues, result_rows=result_rows,
         )
     finally:
