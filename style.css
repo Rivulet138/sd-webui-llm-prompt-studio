@@ -129,8 +129,15 @@
 #llm_prompt_studio_png_batch_table table { min-width: 840px; table-layout: fixed; }
 #llm_prompt_studio_main_tabs .lps-main-workbench > .lps-source-column { flex: 3 1 360px !important; min-width: 0 !important; }
 #llm_prompt_studio_main_tabs .lps-main-workbench > .lps-rules-column { flex: 2 1 280px !important; min-width: 0 !important; }
-.lps-inline-cache { margin: .6rem 0; }
+.lps-inline-cache {
+    /* Gradio Group resets button radius variables inside its content. */
+    --lps-process-action-radius: var(--button-small-radius, 8px);
+    margin: .6rem 0;
+}
 .lps-inline-cache .prose { font-size: .96rem; line-height: 1.5; }
+.lps-inline-cache .lps-process-actions .wrap > label {
+    border-radius: var(--lps-process-action-radius);
+}
 .lps-inline-workbench { width: 100%; margin: .45rem 0; gap: .55rem; }
 .lps-inline-workbench > .gradio-accordion { margin-top: .35rem; }
 .lps-inline-workbench :is(button, input, textarea, select, label) { font-size: max(1rem, 16px); }
@@ -368,7 +375,8 @@
 }
 
 #llm_prompt_studio .lps-primary-actions button,
-#llm_prompt_studio .lps-action-bar button {
+#llm_prompt_studio .lps-action-bar button,
+.lps-inline-cache .lps-primary-actions > button {
     min-height: 2.5rem;
     border-radius: 7px;
     font-weight: 650;

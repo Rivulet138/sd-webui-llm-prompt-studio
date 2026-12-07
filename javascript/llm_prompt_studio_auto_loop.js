@@ -780,7 +780,8 @@
             preset: normalizeChoiceValue(sharedConfig.preset),
             base_model: normalizeChoiceValue(sharedConfig.baseModel),
             safety: normalizeChoiceValue(sharedConfig.safety),
-            template: normalizeChoiceValue(sharedConfig.template || componentValue(inlineId(slot, "template_choice"), "general")),
+            template: normalizeChoiceValue(sharedConfig.template ?? componentValue(inlineId(slot, "template_choice"), "")),
+            template_enabled: sharedConfig.templateEnabled === true,
         });
         return String(data.prompt).trim();
     }
@@ -1005,7 +1006,8 @@
             preset: normalizeChoiceValue(sharedWorkflowValue("preset", overrides.preset || componentValue(inlineId(slot, "preset"), "Danbooru Tags"))),
             baseModel: normalizeChoiceValue(sharedWorkflowValue("base_model", overrides.baseModel || componentValue(inlineId(slot, "base_model"), "Pony / Illustrious"))),
             safety: normalizeChoiceValue(sharedWorkflowValue("safety", overrides.safety || componentValue(inlineId(slot, "safety"), "SFW"))),
-            template: normalizeChoiceValue(overrides.template || componentValue(inlineId(slot, "template_choice"), "general")),
+            template: normalizeChoiceValue(overrides.template ?? componentValue(inlineId(slot, "template_choice"), "")),
+            templateEnabled: overrides.templateEnabled ?? componentChecked(inlineId(slot, "template_enabled"), false),
         };
     }
 

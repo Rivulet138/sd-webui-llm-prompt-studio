@@ -1334,8 +1334,8 @@ def _server_render_prompt(
 
 def _server_queue_prepare_prompt(job, config, history, lenses, cancel_event):
     if _coerce_bool(config.get("direct_prompt"), False):
-        prompt = str(job.get("request") or "").strip()
-        if not prompt:
+        prompt = str(job.get("request") or "")
+        if not prompt.strip():
             raise RuntimeError("直接生图队列中的 Prompt 为空")
         return prompt, "直接使用已处理 Prompt", True
     temperature = _bounded_setting(config.get("temperature", 1.0), 1.0, 0.0, 2.0, float)
@@ -1492,7 +1492,10 @@ def _enqueue_server_queue(payload: dict[str, Any], cancel_event=None) -> dict[st
     requests = payload.get("requests") if isinstance(payload, dict) else None
     if not isinstance(requests, list):
         requests = str(payload.get("source_text") or "").splitlines() if isinstance(payload, dict) else []
-    requests = [str(item).strip() for item in requests if str(item).strip() and not str(item).strip().startswith("#")]
+    config = dict(payload.get("config") or {}) if isinstance(payload, dict) else {}
+    direct_prompt = _coerce_bool(config.get("direct_prompt"), False)
+    requests = [str(item) if direct_prompt else str(item).strip() for item in requests
+                if str(item).strip() and (direct_prompt or not str(item).strip().startswith("#"))]
     if not requests:
         raise ValueError("服务端队列至少需要一条请求")
     if len(requests) > MAX_SERVER_QUEUE_REQUESTS:
@@ -1502,7 +1505,6 @@ def _enqueue_server_queue(payload: dict[str, Any], cancel_event=None) -> dict[st
     target = str(payload.get("target") or "none")
     if target not in {"none", "txt2img"}:
         raise ValueError("服务端队列目标只支持 none 或 txt2img")
-    config = dict(payload.get("config") or {}) if isinstance(payload, dict) else {}
     workflow = _workflow_settings()
     connection = _connection_settings()
     merged = {
@@ -2705,15 +2707,24 @@ def _batch_generate(
     generation_count=8, topic_pool="", base_prompt="", lock_known=True, sample_static=False,
     shared_request="",
     sources_override=None,
+    destination="cache", template_instruction="",
 ):
     global _BATCH_ACTIVE_TASK_ID
+    if destination not in {"cache", "processed_cache", "queue"}:
+        raise ValueError("请选择原始缓存、处理结果库或生图队列")
     continuous = sources_override is None and _normalize_generation_count(generation_count) == 0
     sources, _parse_stats = _build_inspiration_sources(
         source_text, generation_count, topic_pool, base_prompt, lock_known, sample_static, shared_request,
     )
     if sources_override is not None:
         sources = list(sources_override)[:200]
+    template_instruction = str(template_instruction or "").strip()
+    if template_instruction:
+        sources = [source if template_instruction in source else f"{source}\n\n{template_instruction}"
+                   for source in sources]
     preset, base_model = _resolve_preset_model(preset, base_model)
+    fixed_prompt = str(base_prompt or "") if lock_known and str(base_prompt or "").strip() else ""
+    result_db = RESULT_DB if destination == "processed_cache" else DB
     if not sources:
         yield _batch_output("没有可生成的批量任务。", gr.update(), gr.update(), existing_issues or [])
         return
@@ -2727,7 +2738,7 @@ def _batch_generate(
     try:
         cached_sources = {
             source for source in set(sources)
-            if skip_existing and DB.has_source_prompt(source, preset, base_model)
+            if skip_existing and result_db.has_source_prompt(source, preset, base_model)
         }
     except BaseException:
         with _BATCH_CONTROL_LOCK:
@@ -2760,6 +2771,9 @@ def _batch_generate(
                 return
             if random_sources:
                 sources[:] = _build_inspiration_sources("", 8, topic_pool, base_prompt, lock_known, sample_static, shared_request)[0]
+                if template_instruction:
+                    sources[:] = [source if template_instruction in source else f"{source}\n\n{template_instruction}"
+                                  for source in sources]
 
     def cache_updates():
         if continuous:
@@ -2772,6 +2786,10 @@ def _batch_generate(
         return "\n\n问题汇总\n\n" + "\n\n".join(
             f"第 {item['index']} 项：{item['reason']}" for item in issues
         )
+
+    def record_issue(item):
+        issues.append({**item, "base_prompt": base_prompt, "lock_known": lock_known,
+                       "destination": destination})
 
     def set_result(index, prompt, state):
         if continuous:
@@ -2788,7 +2806,9 @@ def _batch_generate(
         nonlocal inserted, duplicates
         if not pending:
             return
-        stats = DB.save_prompts_batch(pending, dedupe=False, trust_score_metadata=True)
+        stats = result_db.save_prompts_batch(
+            pending, dedupe=False, trust_score_metadata=True, preserve_prompt_text=bool(fixed_prompt),
+        )
         inserted += stats["inserted"]
         duplicates += stats["duplicates"]
         pending.clear()
@@ -2803,7 +2823,7 @@ def _batch_generate(
             if _BATCH_CANCEL.is_set():
                 for remaining_index, remaining_source in enumerate([] if continuous else sources[index - 1:], start=index):
                     set_result(remaining_index, "", "已取消")
-                    issues.append({
+                    record_issue({
                         "index": remaining_index, "source": remaining_source, "status": "已取消",
                         "reason": "批量任务已取消，尚未处理", "attempts": 0,
                     })
@@ -2817,12 +2837,12 @@ def _batch_generate(
             if source in cached_sources:
                 skipped += 1
                 set_result(index, "", "已跳过：批次前已有缓存")
-                issues.append({
+                record_issue({
                     "index": index, "source": source, "status": "已跳过",
                     "reason": "批次开始前已有相同输入、输出预设和目标底模的缓存", "attempts": 0,
                 })
                 continue
-            generated, last_status = "", ""
+            generated, generated_delta, last_status = "", "", ""
             request_count += 1
             try:
                 recipe = []
@@ -2834,10 +2854,17 @@ def _batch_generate(
                         allow_when_disabled=bool(sample_static),
                     )
                 batch_directive = _independent_batch_directive(index, used_lenses, recipe=recipe)
+                generation_source = source
+                if fixed_prompt:
+                    generation_source = (
+                        f"FIXED PROMPT (IMMUTABLE):\n{fixed_prompt}\n\nINLINE VARIATION REQUEST:\n{source}"
+                    )
+                    batch_directive += "\n" + prompt_rule("inline", INLINE_DELTA_DIRECTIVE)
                 generated, _system, last_status = _generate(
-                    source, "", preset, system_override, base_model, safety, nsfw_injection, user_instruction,
+                    generation_source, "", preset, system_override, base_model, safety, nsfw_injection, user_instruction,
                     provider, endpoint, model, api_key, temperature, timeout, max_tokens, send_temperature,
-                    remove_bad, remove_terms, shuffle, spaces, max_tags, structured_mode, region_count,
+                    remove_bad, remove_terms, shuffle, spaces, max_tags,
+                    "Plain Prompt" if fixed_prompt else structured_mode, region_count,
                     0, False, "", "", False, _BATCH_CANCEL,
                     batch_directive + "\n" + (
                         f"这是同一批次中的独立任务第 {index}/{total_label} 条。"
@@ -2845,19 +2872,27 @@ def _batch_generate(
                         "请根据原要求自由选择变化，不要把任何变化维度当作硬性模板。"
                         + ("已有主体/角色 Tag、LoRA、权重和明确属性是锁定内容；仅添加服务同一画面的必要细节，不必补齐道具、天气或空间层次。" if lock_known and str(base_prompt or "").strip() else "")
                     ),
-                    preserve_inference_settings=True,
+                    preserve_inference_settings=True, inline_delta=bool(fixed_prompt),
                 )
+                generated_delta = generated
+                if generated and fixed_prompt:
+                    separator = ", " if preset in {
+                        "Danbooru Tags", "Pony / Illustrious Tags", "NoobAI Tags", "Anima Tags", "Danbooru + Natural",
+                    } else "\n"
+                    generated = fixed_prompt + separator + generated
+                    if structured_mode not in {"Plain Prompt", "普通提示词"}:
+                        generated = regional_format(generated, structured_mode, int(region_count or 1))
             except Exception as error:
                 generated, last_status = "", f"生成失败：{_safe_error(error)}"
             if _BATCH_CANCEL.is_set():
                 set_result(index, "", "已取消")
-                issues.append({
+                record_issue({
                     "index": index, "source": source, "status": "已取消",
                     "reason": "当前 LLM 请求已取消，结果未写入缓存", "attempts": 1,
                 })
                 for remaining_index, remaining_source in enumerate([] if continuous else sources[index:], start=index + 1):
                     set_result(remaining_index, "", "已取消")
-                    issues.append({
+                    record_issue({
                         "index": remaining_index, "source": remaining_source, "status": "已取消",
                         "reason": "批量任务已取消，尚未处理", "attempts": 0,
                     })
@@ -2870,7 +2905,7 @@ def _batch_generate(
                 return
             if generated:
                 consecutive_failures = 0
-                batch_history.append(generated)
+                batch_history.append(generated_delta)
                 if continuous:
                     del batch_history[:-200]
                 set_result(index, generated, "生成成功")
@@ -2883,14 +2918,14 @@ def _batch_generate(
                 failed += 1
                 consecutive_failures += 1
                 set_result(index, "", last_status or "生成错误")
-                issues.append({
+                record_issue({
                     "index": index, "source": source, "status": "生成错误",
                     "reason": last_status or "未返回结果", "attempts": 1,
                 })
                 if (not skip_failed or (continuous and consecutive_failures >= 3)) and not _BATCH_CANCEL.is_set():
                     for remaining_index, remaining_source in enumerate([] if continuous else sources[index:], start=index + 1):
                         set_result(remaining_index, "", "未处理")
-                        issues.append({
+                        record_issue({
                             "index": remaining_index, "source": remaining_source, "status": "未处理",
                             "reason": "前一项单次请求失败，批量任务已停止", "attempts": 0,
                         })
@@ -3036,9 +3071,12 @@ def _studio_generate(
     remove_bad, remove_terms, shuffle, spaces, max_tags, structured_mode, region_count,
     query="", min_score=0, filter_output_mode="全部", filter_base_model="全部", existing_issues=None, batch_task_id="",
     generation_count=8, topic_pool="", base_prompt="", lock_known=True, sample_static=False,
+    template_name="", template_enabled=False,
 ):
-    if destination not in {"cache", "queue"}:
-        raise ValueError("请选择生成到缓存或生成并加入生图队列")
+    if destination not in {"cache", "processed_cache", "queue"}:
+        raise ValueError("请选择原始缓存、处理结果库或生图队列")
+    request = _request_with_template(request, template_name, template_enabled) if str(request or "").strip() else ""
+    template_instruction = _template_request(template_name) if _coerce_bool(template_enabled) else ""
     yield from _studio_run(
         _batch_generate(
             source_text, skip_existing, skip_failed,
@@ -3047,6 +3085,7 @@ def _studio_generate(
             remove_bad, remove_terms, shuffle, spaces, max_tags, structured_mode, region_count,
             query, min_score, filter_output_mode, filter_base_model, existing_issues, batch_task_id,
             generation_count, topic_pool, base_prompt, lock_known, sample_static, shared_request=request,
+            destination=destination, template_instruction=template_instruction,
         ), destination, generation_settings, task_id, continuous=_normalize_generation_count(generation_count) == 0,
     )
 
@@ -3091,6 +3130,9 @@ def _retry_batch_issues(
         remove_bad, remove_terms, shuffle, spaces, max_tags, structured_mode, region_count,
         query, min_score, filter_output_mode, filter_base_model, selected, task_id,
         sources_override=[str(item["source"]) for item in selected],
+        base_prompt=selected[0].get("base_prompt", ""),
+        lock_known=selected[0].get("lock_known", True),
+        destination=selected[0].get("destination", "cache"),
     )
     for status, table, cache_choices, _issue_table, _issue_choices, retry_issues, result_rows in generator:
         remapped = []
@@ -4726,14 +4768,17 @@ def _custom_templates() -> dict[str, dict[str, Any]]:
 
 
 def _template_choices():
-    return [*BUILTIN_TEMPLATE_CHOICES, *[(name, f"custom:{name}") for name in _custom_templates()]]
+    return [("留空（不使用模板）", ""), *BUILTIN_TEMPLATE_CHOICES,
+            *[(name, f"custom:{name}") for name in _custom_templates()]]
 
 
 def _template_request(template_name):
-    key = str(template_name or "general")
+    key = str(template_name or "").strip()
+    if not key:
+        return ""
     record = (_builtin_templates().get(key) if key in _builtin_templates()
               else _custom_templates().get(key[7:], {}) if key.startswith("custom:")
-              else _builtin_templates()["general"])
+              else {})
     content = str(record.get("content", "")).strip()
     if not content:
         return ""
@@ -4753,6 +4798,16 @@ def _template_request(template_name):
             and record.get("duplicate_policy") == "skip_and_continue"):
         return content
     return content + "\n\nTEMPLATE RULES:\n" + "\n".join(rendered)
+
+
+def _request_with_template(request, template_name="", template_enabled=False):
+    request = str(request or "").strip()
+    if not _coerce_bool(template_enabled, False):
+        return request
+    content = _template_request(template_name)
+    if content and content not in request:
+        return f"{request}\n\n{content}".strip()
+    return request
 
 
 def _native_cache_database(source: str) -> StudioDB:
@@ -5055,18 +5110,18 @@ def _native_cache_release(token: str, commit: bool = False) -> dict[str, Any]:
 
 
 def _set_default_template(template_name):
-    key = str(template_name or "general").strip()
-    valid = {value for _, value in BUILTIN_TEMPLATE_CHOICES} | {f"custom:{name}" for name in _custom_templates()}
+    key = str(template_name or "").strip()
+    valid = {""} | {value for _, value in BUILTIN_TEMPLATE_CHOICES} | {f"custom:{name}" for name in _custom_templates()}
     if key not in valid:
-        key = "general"
+        key = ""
     DB.set_setting(DEFAULT_TEMPLATE_SETTING, key)
-    return f"默认模板已设为：{key}"
+    return f"默认模板已设为：{key or '留空'}"
 
 
 def _default_template_choice():
-    key = str(DB.get_setting(DEFAULT_TEMPLATE_SETTING, "general") or "general")
-    valid = {value for _, value in BUILTIN_TEMPLATE_CHOICES} | {f"custom:{name}" for name in _custom_templates()}
-    return key if key in valid else "general"
+    key = str(DB.get_setting(DEFAULT_TEMPLATE_SETTING, "") or "")
+    valid = {""} | {value for _, value in BUILTIN_TEMPLATE_CHOICES} | {f"custom:{name}" for name in _custom_templates()}
+    return key if key in valid else ""
 
 
 def _save_custom_template(name, content, preserve_fixed_prompt=True,
@@ -5117,12 +5172,12 @@ def _delete_custom_template(template_name):
     name = key[7:]
     templates = _custom_templates()
     if name not in templates:
-        return ("找不到要删除的自定义模板。", *(_template_dropdown_update(value="general") for _ in range(1 + len(_INLINE_TEMPLATE_COMPONENTS))))
+        return ("找不到要删除的自定义模板。", *(_template_dropdown_update(value="") for _ in range(1 + len(_INLINE_TEMPLATE_COMPONENTS))))
     del templates[name]
     DB.set_setting(CUSTOM_TEMPLATES_SETTING, templates)
-    if DB.get_setting(DEFAULT_TEMPLATE_SETTING, "general") == key:
-        DB.set_setting(DEFAULT_TEMPLATE_SETTING, "general")
-    return (f"模板“{name}”已删除。", *(_template_dropdown_update(value="general") for _ in range(1 + len(_INLINE_TEMPLATE_COMPONENTS))))
+    if DB.get_setting(DEFAULT_TEMPLATE_SETTING, "") == key:
+        DB.set_setting(DEFAULT_TEMPLATE_SETTING, "")
+    return (f"模板“{name}”已删除。", *(_template_dropdown_update(value="") for _ in range(1 + len(_INLINE_TEMPLATE_COMPONENTS))))
 
 
 def _template_dropdown_update(value=None):
@@ -5410,7 +5465,7 @@ def _save_inline_processed_result(stage, record, result):
     result_id = RESULT_DB.save_prompt(
         str(result or "").strip(), "", (stage or {}).get("config", {}).get("preset", "Danbooru Tags"),
         (stage or {}).get("config", {}).get("resolved_model", ""), 0,
-        tags=f"source_cache_id:{source_id}", score_source="processed",
+        tags="" if source_namespace == "input" else f"source_cache_id:{source_id}", score_source="processed",
         source_kind="inline_processed", source_ref=source_ref, dedupe=False,
     )
     return int(result_id)
@@ -5776,6 +5831,40 @@ def _inline_cache_process_stage(stage, cancel_id):
     yield stage, rows, rows[0][2] if rows else "", message
 
 
+def _inline_cache_process_prompt(source, action, model_preset, instruction, cancel_id):
+    source = str(source or "").strip()
+    if not source:
+        yield "", "请输入待处理 Prompt。"
+        return
+    action = _canonical_action(action)
+    if action not in _CACHE_PROCESS_ACTIONS:
+        yield "", "请选择有效的处理操作。"
+        return
+    preset, base_model = _resolve_preset_model(model_preset, "")
+    if preset not in PRESETS:
+        yield "", "请选择有效的目标模型预设。"
+        return
+    stage = {
+        "version": 2, "run_id": uuid.uuid4().hex,
+        "tasks": [{"record": {"id": 0, "_cache_source": "input"}, "source": source}],
+        "items": [], "errors": {}, "complete": False,
+        "config": {
+            "action": action, "preset": preset, "base_model": base_model,
+            "resolved_model": base_model, "instruction": str(instruction or ""),
+        },
+    }
+    stream = _inline_cache_process_stage(stage, cancel_id)
+    try:
+        for snapshot, _rows, result, message in stream:
+            message = message.replace("继续处理未完成", "重新提交处理")
+            errors = list(snapshot.get("errors", {}).values())
+            if errors:
+                message += "\n\n" + "\n\n".join(errors)
+            yield result, message
+    finally:
+        stream.close()
+
+
 def _inline_cache_run(scope, record, source, query, output_mode, base_model_filter,
                       action, preset, base_model, instruction, cancel_id):
     records = [record] if scope == "当前记录" and record else (
@@ -5957,6 +6046,48 @@ def _create_inline_cache_panel(slot, prompt_target, queue_controls):
     cache_inference = _processed_cache_inference_settings()
     initial_picker, initial_message, _, _, _ = _cache_picker_view()
     with gr.Accordion("缓存处理", open=False, elem_id=prefix, elem_classes=["lps-inline-cache"]):
+        with gr.Group(elem_classes=["lps-settings-section"]):
+            with gr.Row(elem_classes=["lps-form-row"]):
+                with gr.Column(scale=3):
+                    single_source = gr.Textbox(
+                        label="待处理 Prompt", lines=5, max_lines=24,
+                        placeholder="输入或粘贴需要转换、润色或扩写的 Prompt",
+                        elem_id=f"{prefix}_single_source",
+                    )
+                    single_instruction = gr.Textbox(
+                        label="处理要求", lines=2, max_lines=6,
+                        placeholder="可留空，或限定扩写方向、润色重点与需要保留的细节",
+                        elem_id=f"{prefix}_single_instruction",
+                    )
+                with gr.Column(scale=2):
+                    single_model_preset = gr.Dropdown(
+                        label="目标模型预设", choices=MODEL_PRESET_UI_CHOICES,
+                        value=_model_preset_value(workflow["preset"], workflow["base_model"]),
+                        elem_id=f"{prefix}_single_model_preset",
+                    )
+                    single_action = gr.Radio(
+                        label="处理操作", choices=ACTION_UI_CHOICES, value="Convert",
+                        elem_id=f"{prefix}_single_action",
+                        elem_classes=["lps-process-actions"],
+                    )
+            with gr.Row(elem_classes=["lps-primary-actions", "lps-action-bar"]):
+                single_run = gr.Button("处理并保存到处理结果库", variant="primary", elem_id=f"{prefix}_single_run")
+                single_cancel = gr.Button("取消处理", variant="stop", elem_id=f"{prefix}_single_cancel")
+            single_cancel_id = gr.State(lambda: uuid.uuid4().hex)
+            single_status = gr.Markdown("", elem_id=f"{prefix}_single_status", elem_classes=["lps-status"])
+            single_result = gr.Textbox(
+                label="处理结果", lines=6, max_lines=40,
+                elem_id=f"{prefix}_single_result", elem_classes=["lps-output"],
+            )
+
+        single_run.click(
+            _inline_cache_process_prompt,
+            inputs=[single_source, single_action, single_model_preset, single_instruction, single_cancel_id],
+            outputs=[single_result, single_status],
+        )
+        single_cancel.click(_cancel_png_batch, inputs=single_cancel_id, outputs=single_status, queue=False)
+
+        gr.Markdown("### 缓存记录处理")
         query = gr.Textbox(label="搜索缓存", placeholder="关键词，回车搜索", lines=1, elem_id=f"{prefix}_query")
         with gr.Row(elem_classes=["lps-form-row"]):
             previous = gr.Button("上一页", size="sm", elem_id=f"{prefix}_previous")
@@ -5975,8 +6106,15 @@ def _create_inline_cache_panel(slot, prompt_target, queue_controls):
             )
             preset = gr.State(workflow["preset"])
             model = gr.State(workflow["base_model"])
-            action = gr.Radio(label="操作", choices=ACTION_UI_CHOICES, value="Polish", elem_id=f"{prefix}_action")
-        instruction = gr.Textbox(label="处理要求", lines=1, max_lines=6, elem_id=f"{prefix}_instruction")
+            action = gr.Radio(
+                label="操作", choices=ACTION_UI_CHOICES, value="Polish",
+                elem_id=f"{prefix}_action", elem_classes=["lps-process-actions"],
+            )
+        instruction = gr.Textbox(
+            label="处理要求", lines=1, max_lines=6,
+            placeholder="可留空，或限定扩写方向、润色重点与需要保留的细节",
+            elem_id=f"{prefix}_instruction",
+        )
         with gr.Accordion("处理参数", open=False, visible=False, elem_classes=["lps-settings-section"]):
             gr.Markdown("与设置页的“处理模型”共用配置，结果保存到处理结果库。")
             with gr.Row(elem_classes=["lps-model-settings-row"]):
@@ -6160,6 +6298,10 @@ def _create_inline_panel(slot, prompt_target):
                         placeholder="动作、场景、镜头、光线",
                         elem_id=f"llm_prompt_studio_{slot}_inline_variation",
                     )
+                inline_template_enabled = gr.Checkbox(
+                    label="启用模板", value=False,
+                    elem_id=f"llm_prompt_studio_{slot}_inline_template_enabled",
+                )
                 with gr.Row(elem_classes=["lps-template-picker"]):
                     inline_template_choice = gr.Dropdown(
                         label="快速模板", choices=_template_choices(),
@@ -6211,7 +6353,8 @@ def _create_inline_panel(slot, prompt_target):
                 js=f"(source) => window.llmPromptStudioAutoLoop.syncCacheCursor('{slot}', source)", queue=False,
             )
             inline_write_mode.change(lambda mode: gr.update(visible=mode == "marker"), inputs=inline_write_mode, outputs=inline_marker, queue=False)
-            inline_template_button.click(_template_request, inputs=inline_template_choice, outputs=request)
+            inline_template_button.click(lambda key: bool(key), inputs=inline_template_choice,
+                                         outputs=inline_template_enabled, queue=False)
             inline_generate_button.click(
                 fn=None,
                 inputs=[
@@ -6219,15 +6362,16 @@ def _create_inline_panel(slot, prompt_target):
                     request,
                     inline_variation,
                     inline_template_choice,
+                    inline_template_enabled,
                     inline_write_mode,
                     inline_marker,
                 ],
                 outputs=[],
                 js=(
-                    f"(source, request, variation, template, writeMode, marker) => "
+                    f"(source, request, variation, template, templateEnabled, writeMode, marker) => "
                     f"window.llmPromptStudioAutoLoop.inlineOnce({{"
                     f"slot: '{slot}', source, destination: 'prompt', request, variation, "
-                    f"template, count: 1, writeMode, marker}})"
+                    f"template, templateEnabled, count: 1, writeMode, marker}})"
                 ),
                 queue=False,
             )
@@ -6565,12 +6709,14 @@ def _api_inline_generate(payload: dict[str, Any]):
         payload["preset"] = _canonical_preset(payload["preset"])
     if "base_model" in payload:
         payload["base_model"] = _canonical_base_model(payload["base_model"])
-    allowed_fields = {"request", "source_tags", "variation", "template", "model_preset", "preset", "base_model", "safety", "slot", "request_id", "cache_result"}
+    allowed_fields = {"request", "source_tags", "variation", "template", "template_enabled", "model_preset", "preset", "base_model", "safety", "slot", "request_id", "cache_result"}
     unknown_fields = sorted(set(payload) - allowed_fields)
     if unknown_fields:
         raise ValueError(f"Inline API request contains unsupported fields: {', '.join(unknown_fields)}")
     if "cache_result" in payload and not isinstance(payload["cache_result"], bool):
         raise ValueError("cache_result must be a boolean")
+    if "template_enabled" in payload and not isinstance(payload["template_enabled"], bool):
+        raise ValueError("template_enabled must be a boolean")
     workflow = _workflow_settings()
     preset, base_model = _resolve_preset_model(
         payload.get("model_preset", payload.get("preset", workflow["preset"])),
@@ -6590,11 +6736,8 @@ def _api_inline_generate(payload: dict[str, Any]):
     if not request_id or len(request_id) > 128:
         raise ValueError("Inline request_id must contain 1 to 128 characters")
     request = str(payload.get("request") or "").strip()
-    template_key = str(payload.get("template") or "").strip()
-    if template_key:
-        template_request = _template_request(template_key)
-        if template_request and template_request not in request:
-            request = f"{request}\n\n{template_request}".strip()
+    if payload.get("template_enabled", False):
+        request = _request_with_template(request, payload.get("template"), True)
     variation = str(payload.get("variation") or "").strip()
     if variation:
         request = f"{request}\n\nBATCH VARIATION SCOPE:\n{variation}" if request else variation
@@ -6829,7 +6972,7 @@ def on_ui_tabs():
                     with gr.Column(scale=3, elem_classes=["lps-source-column", "lps-panel"]):
                         request = gr.Textbox(
                             label="创作要求",
-                            value=_template_request(_default_template_choice()),
+                            value="",
                             lines=4, max_lines=24,
                             placeholder="描述主体、场景与风格",
                             elem_id="llm_prompt_studio_request",
@@ -6838,6 +6981,9 @@ def on_ui_tabs():
                             label="固定 Prompt",
                             lines=4, max_lines=24,
                             elem_id="llm_prompt_studio_source_tags",
+                        )
+                        generation_template_enabled = gr.Checkbox(
+                            label="启用模板", value=False, elem_id="llm_prompt_studio_template_enabled",
                         )
                         with gr.Row(elem_classes=["lps-template-picker"]):
                             template_choice = gr.Dropdown(
@@ -6899,7 +7045,7 @@ def on_ui_tabs():
                         batch_base_prompt = source_tags
                 with gr.Row(elem_classes=["lps-generation-destination", "lps-toolbar"]):
                     generation_destination = gr.Radio(
-                        label="生成去向", choices=[("仅保存到缓存", "cache"), ("生成并加入生图队列", "queue")],
+                        label="生成去向", choices=[("保存到原始缓存", "cache"), ("保存到处理结果库", "processed_cache"), ("生成并加入生图队列", "queue")],
                         value="cache", elem_id="llm_prompt_studio_generation_destination", scale=3,
                     )
                     batch_generation_count = gr.Number(
@@ -6919,7 +7065,7 @@ def on_ui_tabs():
                     )
                     batch_base_prompt = source_tags
                     with gr.Row():
-                        batch_lock_known = gr.Checkbox(label="保留固定主体、LoRA 和权重", value=True, elem_id="llm_prompt_studio_batch_lock_known")
+                        batch_lock_known = gr.Checkbox(label="原样保留固定 Prompt", value=True, elem_id="llm_prompt_studio_batch_lock_known")
                         batch_sample_static = gr.Checkbox(label="静态词库抽样", value=False, elem_id="llm_prompt_studio_batch_sample_static")
                     with gr.Row():
                         batch_skip_existing = gr.Checkbox(label="跳过已缓存的要求", value=workflow["batch_skip_existing"])
@@ -7480,8 +7626,10 @@ def on_ui_tabs():
                                 wd_batch_records = gr.State([])
                                 wd_batch_id = gr.State(lambda: uuid.uuid4().hex, delete_callback=_wd14_release_batch)
 
-        template_button.click(_template_request, inputs=template_choice, outputs=request)
-        prompt_template_button.click(_template_request, inputs=prompt_template_choice, outputs=request)
+        template_button.click(lambda key: bool(key), inputs=template_choice,
+                              outputs=generation_template_enabled, queue=False)
+        prompt_template_button.click(lambda key: bool(key), inputs=prompt_template_choice,
+                                     outputs=generation_template_enabled, queue=False)
         _bind_template_editors([
             dict(choice=template_choice,
                  fields=[template_name, template_content, template_preserve_fixed,
@@ -7756,11 +7904,12 @@ def on_ui_tabs():
             js="(settings) => [window.llmPromptStudioAutoLoop?.readTxt2imgSettings?.() || settings]", queue=False,
         ).then(
             _studio_generate,
-            inputs=[request, generation_destination, server_queue_generation_settings, batch_task_id, batch_sources, batch_skip_existing, batch_skip_failed, preset, system_override, base_model, safety, nsfw_injection, user_instruction, provider, endpoint, model, api_key, temperature, timeout, max_tokens, send_temperature, remove_bad, remove_terms, shuffle, spaces, max_tags, structured_mode, region_count, *cache_filter_inputs, batch_issue_state, batch_task_id, batch_generation_count, batch_topic_pool, batch_base_prompt, batch_lock_known, batch_sample_static],
+            inputs=[request, generation_destination, server_queue_generation_settings, batch_task_id, batch_sources, batch_skip_existing, batch_skip_failed, preset, system_override, base_model, safety, nsfw_injection, user_instruction, provider, endpoint, model, api_key, temperature, timeout, max_tokens, send_temperature, remove_bad, remove_terms, shuffle, spaces, max_tags, structured_mode, region_count, *cache_filter_inputs, batch_issue_state, batch_task_id, batch_generation_count, batch_topic_pool, batch_base_prompt, batch_lock_known, batch_sample_static,
+                    generation_template_choice, generation_template_enabled],
             outputs=generation_outputs,
         )
         generation_destination.change(
-            lambda destination: (gr.update(value="生成并加入生图队列" if destination == "queue" else "生成到缓存"), gr.update(visible=destination == "queue")),
+            lambda destination: (gr.update(value={"cache": "生成到缓存", "processed_cache": "生成到处理结果库", "queue": "生成并加入生图队列"}[destination]), gr.update(visible=destination == "queue")),
             inputs=generation_destination, outputs=[generate, generation_queue_panel], queue=False,
         )
         batch_cancel.click(

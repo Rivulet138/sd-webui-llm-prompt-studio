@@ -211,6 +211,30 @@ test("inline and auto-loop generation send the current combined model preset", a
     assert.equal(bodies[1].body.model_preset, "Flux Natural");
 });
 
+test("inline templates stay disabled by default and preserve an explicit blank selection", async () => {
+    const bodies = [];
+    const h = harness({ fetch: async (url, options) => {
+        bodies.push(JSON.parse(options.body));
+        return response({ prompt: "one cat" });
+    } });
+    valueControl(h, "llm_prompt_studio_txt2img_inline_template_choice", "general");
+    const run = h.test.beginInlineRun("txt2img", "txt2img");
+    await h.test.generateInlinePrompt({ slot: "txt2img", request: "one cat" }, run);
+    assert.equal(bodies[0].template, "general");
+    assert.equal(bodies[0].template_enabled, false);
+
+    await h.test.generateInlinePrompt({ slot: "txt2img", template: "", templateEnabled: true }, run);
+    assert.equal(bodies[1].template, "");
+    assert.equal(bodies[1].template_enabled, true);
+
+    await h.test.generateInlinePrompt({ slot: "txt2img", template: "general", templateEnabled: true }, run);
+    assert.equal(bodies[2].template, "general");
+    assert.equal(bodies[2].template_enabled, true);
+
+    await h.test.generateInlinePrompt({ slot: "txt2img", template: "general", templateEnabled: "false" }, run);
+    assert.equal(bodies[3].template_enabled, false);
+});
+
 test("readTxt2imgSettings reads current scheduler, styles, and Hires controls", () => {
     const h = harness();
     valueControl(h, "txt2img_neg_prompt", "bad");

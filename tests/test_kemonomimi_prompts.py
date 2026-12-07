@@ -229,7 +229,9 @@ class KemonomimiPromptTests(unittest.TestCase):
         ))
         generated.assert_called_once()
         source = generated.call_args.args[0]
-        self.assertEqual(source, "已有固定主体/角色 Tag：fox ears, white hair。保留其中的身份、LoRA、权重、明确属性和安全限制；在此基础上完成本条创作要求：" + self.inspiration_api().KEMONOMIMI_TEMPLATE)
+        self.assertTrue(source.startswith("FIXED PROMPT (IMMUTABLE):\nfox ears, white hair\n\nINLINE VARIATION REQUEST:\n"))
+        self.assertIn(self.inspiration_api().KEMONOMIMI_TEMPLATE, source)
+        self.assertTrue(generated.call_args.kwargs["inline_delta"])
         recipe.assert_not_called()
         schedule.assert_not_called()
         self.assertIn("失败 0", results[-1])

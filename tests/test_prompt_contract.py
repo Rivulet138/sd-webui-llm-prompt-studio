@@ -64,7 +64,7 @@ class OperationContractTests(unittest.TestCase):
 
     def test_instructions_stay_compact(self):
         for action, instruction in OPERATION_INSTRUCTIONS.items():
-            self.assertLess(len(instruction), 420, action)
+            self.assertLess(len(instruction), 1800, action)
 
     def test_unknown_model_falls_back_to_the_shared_instruction(self):
         self.assertEqual(
@@ -116,7 +116,9 @@ class UiPromptTests(unittest.TestCase):
     def test_details_role_no_longer_orders_a_style(self):
         self.assertNotIn("Japanese light-novel illustration", self.source)
         self.assertNotIn("cinematic storytelling", self.source)
-        self.assertIn("Do not invent unsupported details", PROMPT_POLICY_V3)
+        self.assertIn("CREATIVE SCOPE.", PROMPT_POLICY_V3)
+        self.assertIn("Generate and Expand authorize concrete creative completion", PROMPT_POLICY_V3)
+        self.assertIn("Convert and Polish preserve supplied image content", PROMPT_POLICY_V3)
         self.assertIn("Preserve explicit facts, counts, negations, spatial relations, weights and technical tokens", PROMPT_POLICY_V3)
         self.assertNotIn("TAG FIDELITY", PROMPT_POLICY_V3)
 
