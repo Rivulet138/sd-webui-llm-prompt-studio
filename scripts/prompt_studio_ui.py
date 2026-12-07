@@ -4720,17 +4720,14 @@ def _custom_templates() -> dict[str, dict[str, Any]]:
 
 
 def _template_choices():
-    return [("留空（不使用模板）", ""), *BUILTIN_TEMPLATE_CHOICES,
-            *[(name, f"custom:{name}") for name in _custom_templates()]]
+    return [*BUILTIN_TEMPLATE_CHOICES, *[(name, f"custom:{name}") for name in _custom_templates()]]
 
 
 def _template_request(template_name):
-    key = str(template_name or "").strip()
-    if not key:
-        return ""
+    key = str(template_name or "general")
     record = (_builtin_templates().get(key) if key in _builtin_templates()
               else _custom_templates().get(key[7:], {}) if key.startswith("custom:")
-              else {})
+              else _builtin_templates()["general"])
     content = str(record.get("content", "")).strip()
     if not content:
         return ""
@@ -4750,16 +4747,6 @@ def _template_request(template_name):
             and record.get("duplicate_policy") == "skip_and_continue"):
         return content
     return content + "\n\nTEMPLATE RULES:\n" + "\n".join(rendered)
-
-
-def _request_with_template(request, template_name="", template_enabled=False):
-    request = str(request or "").strip()
-    if not _coerce_bool(template_enabled, False):
-        return request
-    content = _template_request(template_name)
-    if content and content not in request:
-        return f"{request}\n\n{content}".strip()
-    return request
 
 
 def _native_cache_database(source: str) -> StudioDB:
@@ -5062,18 +5049,18 @@ def _native_cache_release(token: str, commit: bool = False) -> dict[str, Any]:
 
 
 def _set_default_template(template_name):
-    key = str(template_name or "").strip()
-    valid = {""} | {value for _, value in BUILTIN_TEMPLATE_CHOICES} | {f"custom:{name}" for name in _custom_templates()}
+    key = str(template_name or "general").strip()
+    valid = {value for _, value in BUILTIN_TEMPLATE_CHOICES} | {f"custom:{name}" for name in _custom_templates()}
     if key not in valid:
-        key = ""
+        key = "general"
     DB.set_setting(DEFAULT_TEMPLATE_SETTING, key)
-    return f"默认模板已设为：{key or '留空'}"
+    return f"默认模板已设为：{key}"
 
 
 def _default_template_choice():
-    key = str(DB.get_setting(DEFAULT_TEMPLATE_SETTING, "") or "")
-    valid = {""} | {value for _, value in BUILTIN_TEMPLATE_CHOICES} | {f"custom:{name}" for name in _custom_templates()}
-    return key if key in valid else ""
+    key = str(DB.get_setting(DEFAULT_TEMPLATE_SETTING, "general") or "general")
+    valid = {value for _, value in BUILTIN_TEMPLATE_CHOICES} | {f"custom:{name}" for name in _custom_templates()}
+    return key if key in valid else "general"
 
 
 def _save_custom_template(name, content, preserve_fixed_prompt=True,
@@ -5124,12 +5111,12 @@ def _delete_custom_template(template_name):
     name = key[7:]
     templates = _custom_templates()
     if name not in templates:
-        return ("找不到要删除的自定义模板。", *(_template_dropdown_update(value="") for _ in range(1 + len(_INLINE_TEMPLATE_COMPONENTS))))
+        return ("找不到要删除的自定义模板。", *(_template_dropdown_update(value="general") for _ in range(1 + len(_INLINE_TEMPLATE_COMPONENTS))))
     del templates[name]
     DB.set_setting(CUSTOM_TEMPLATES_SETTING, templates)
-    if DB.get_setting(DEFAULT_TEMPLATE_SETTING, "") == key:
-        DB.set_setting(DEFAULT_TEMPLATE_SETTING, "")
-    return (f"模板“{name}”已删除。", *(_template_dropdown_update(value="") for _ in range(1 + len(_INLINE_TEMPLATE_COMPONENTS))))
+    if DB.get_setting(DEFAULT_TEMPLATE_SETTING, "general") == key:
+        DB.set_setting(DEFAULT_TEMPLATE_SETTING, "general")
+    return (f"模板“{name}”已删除。", *(_template_dropdown_update(value="general") for _ in range(1 + len(_INLINE_TEMPLATE_COMPONENTS))))
 
 
 def _template_dropdown_update(value=None):
