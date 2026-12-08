@@ -2117,6 +2117,7 @@ def _load_transform_provider_settings(provider):
         settings["thinking_enabled"], settings["thinking_budget"], settings["reasoning_effort"],
         settings["send_temperature"],
         _credential_status(provider, settings["endpoint"]),
+        "",
     )
 
 
@@ -2204,9 +2205,9 @@ def _fallback_status(settings):
 def _load_fallback_provider_settings(provider):
     provider = _canonical_provider(provider)
     if provider not in PROVIDER_PROFILES:
-        return "", gr.update(value=""), "备用模型已关闭。"
+        return "", gr.update(value=""), "备用模型已关闭。", ""
     settings = _connection_settings(provider)
-    return settings["endpoint"], gr.update(value=settings["model"]), _credential_status(provider, settings["endpoint"])
+    return settings["endpoint"], gr.update(value=settings["model"]), _credential_status(provider, settings["endpoint"]), ""
 
 
 def _load_provider_settings(provider):
@@ -2220,6 +2221,7 @@ def _load_provider_settings(provider):
         settings["max_tokens"], settings["send_temperature"], settings["retry_count"], settings["thinking_enabled"], settings["thinking_budget"], settings["reasoning_effort"],
         _credential_status(settings["provider"], settings["endpoint"]) + " " + _fallback_status(settings),
         settings["top_p"], gr.update(value=settings["top_k"], visible=_supports_top_k(provider)),
+        "", "",
     )
 
 
@@ -3313,6 +3315,23 @@ def _save_llm_settings(
     )
 
 
+def _autosave_llm_settings(*args):
+    """Persist edited controls without writing a stale snapshot back to the form."""
+    return _save_llm_settings(*args)[0]
+
+
+def _autosave_discovered_models(status, *args):
+    if not str(status).startswith("已获取"):
+        return status
+    return f"{status} {_autosave_llm_settings(*args)}"
+
+
+def _autosave_discovered_transform_models(status, *args):
+    if not str(status).startswith("已获取"):
+        return status
+    return f"{status} {_save_transform_llm_settings(*args)}"
+
+
 def _load_model_file(file_path):
     """Load a JSON model profile or register a local weight file path."""
     path_text = str(file_path or "").strip()
@@ -3382,6 +3401,10 @@ def _clear_llm_credentials(provider, endpoint):
     except ValueError as error:
         return f"清除失败：{_safe_error(error)}"
     return "当前服务密钥已清除。" if cleared else "当前服务尚未保存密钥。"
+
+
+def _clear_llm_credential_input(provider, endpoint):
+    return _clear_llm_credentials(provider, endpoint), ""
 
 
 _LORA_TOKEN_RE = re.compile(r"<lora:[^>]+>", re.IGNORECASE)
@@ -4018,6 +4041,8 @@ def _expand_or_polish(
     # embeds any explicitly requested static references in its input.
     static_tags = []
     directive = "" if faithful_edit else str(batch_directive or "").strip()
+    if action_name == "Expand" and not directive:
+        directive = _independent_creative_directive(recipe=())
     previous = [] if faithful_edit else [str(item).strip() for item in (previous_outputs or []) if str(item).strip()]
     if directive:
         exclusion_terms = _diversity_exclusion_terms_from_outputs(previous, source)
@@ -5402,7 +5427,8 @@ def inject_inline_before_negative(component, **kwargs):
 
 
 def _inline_cache_transform(source, action, preset, base_model, instruction, cancel_event,
-                            workflow_settings=None, connection_settings=None, system_override=None):
+                            workflow_settings=None, connection_settings=None, system_override=None,
+                            batch_directive="", previous_outputs=None):
     workflow = dict(_workflow_settings() if workflow_settings is None else workflow_settings)
     connection = dict(_transform_llm_settings() if connection_settings is None else connection_settings)
     preset, base_model = _resolve_preset_model(preset, base_model)
@@ -5416,6 +5442,7 @@ def _inline_cache_transform(source, action, preset, base_model, instruction, can
         connection["temperature"], connection["timeout"], connection["max_tokens"], connection["send_temperature"],
         workflow["remove_bad"], workflow["remove_terms"], workflow["shuffle"], workflow["spaces"],
         workflow["max_tags"], "Plain Prompt", 1, cancel_event,
+        batch_directive=batch_directive, previous_outputs=previous_outputs,
         connection_settings=connection, preserve_inference_settings=True,
     )
 
@@ -5563,7 +5590,7 @@ def _api_cache_process(payload: dict[str, Any]):
     try:
         connection = dict(_transform_llm_settings())
         supplement, _ = _load_system_prompt_profile(canonical_preset, resolved_model)
-        for record in records:
+        for index, record in enumerate(records, 1):
             ident = f"{record['_cache_source']}:{record['id']}"
             try:
                 result, status = _inline_cache_transform(
@@ -5571,6 +5598,11 @@ def _api_cache_process(payload: dict[str, Any]):
                     payload.get("instruction", ""), None,
                     workflow_settings=workflow, connection_settings=connection,
                     system_override=supplement,
+                    batch_directive=(
+                        _independent_batch_directive(index, recipe=())
+                        if action in {"Expand", "ConvertThenExpand"} else ""
+                    ),
+                    previous_outputs=[item["prompt"] for item in stage["items"]],
                 )
                 if not str(result or "").strip():
                     raise ValueError(status or "LLM 未返回结果")
@@ -5792,6 +5824,11 @@ def _inline_cache_process_stage(stage, cancel_id):
                     config["instruction"], event,
                     workflow_settings=workflow, connection_settings=connection,
                     system_override=supplement,
+                    batch_directive=(
+                        _independent_batch_directive(index, recipe=())
+                        if config["action"] in {"Expand", "ConvertThenExpand"} else ""
+                    ),
+                    previous_outputs=[item["result"] for item in stage.get("items", [])],
                 )
                 if event.is_set():
                     break
@@ -5831,7 +5868,7 @@ def _inline_cache_process_stage(stage, cancel_id):
     yield stage, rows, rows[0][2] if rows else "", message
 
 
-def _inline_cache_process_prompt(source, action, model_preset, instruction, cancel_id):
+def _inline_cache_process_prompt(source, action, model_preset, instruction, cancel_id, generation_count=1):
     source = str(source or "").strip()
     if not source:
         yield "", "请输入待处理 Prompt。"
@@ -5844,9 +5881,13 @@ def _inline_cache_process_prompt(source, action, model_preset, instruction, canc
     if preset not in PRESETS:
         yield "", "请选择有效的目标模型预设。"
         return
+    count = max(1, _normalize_generation_count(generation_count, default=1))
     stage = {
         "version": 2, "run_id": uuid.uuid4().hex,
-        "tasks": [{"record": {"id": 0, "_cache_source": "input"}, "source": source}],
+        "tasks": [
+            {"record": {"id": index, "_cache_source": "input"}, "source": source}
+            for index in range(count)
+        ],
         "items": [], "errors": {}, "complete": False,
         "config": {
             "action": action, "preset": preset, "base_model": base_model,
@@ -5855,7 +5896,8 @@ def _inline_cache_process_prompt(source, action, model_preset, instruction, canc
     }
     stream = _inline_cache_process_stage(stage, cancel_id)
     try:
-        for snapshot, _rows, result, message in stream:
+        for snapshot, _rows, _result, message in stream:
+            result = "\n\n".join(item["result"] for item in snapshot.get("items", []))
             message = message.replace("继续处理未完成", "重新提交处理")
             errors = list(snapshot.get("errors", {}).values())
             if errors:
@@ -6071,6 +6113,10 @@ def _create_inline_cache_panel(slot, prompt_target, queue_controls):
                         elem_classes=["lps-process-actions"],
                     )
             with gr.Row(elem_classes=["lps-primary-actions", "lps-action-bar"]):
+                single_count = gr.Number(
+                    label="生成数量", value=1, minimum=1, maximum=200, precision=0,
+                    elem_id=f"{prefix}_single_count", scale=1,
+                )
                 single_run = gr.Button("处理并保存到处理结果库", variant="primary", elem_id=f"{prefix}_single_run")
                 single_cancel = gr.Button("取消处理", variant="stop", elem_id=f"{prefix}_single_cancel")
             single_cancel_id = gr.State(lambda: uuid.uuid4().hex)
@@ -6082,7 +6128,7 @@ def _create_inline_cache_panel(slot, prompt_target, queue_controls):
 
         single_run.click(
             _inline_cache_process_prompt,
-            inputs=[single_source, single_action, single_model_preset, single_instruction, single_cancel_id],
+            inputs=[single_source, single_action, single_model_preset, single_instruction, single_cancel_id, single_count],
             outputs=[single_result, single_status],
         )
         single_cancel.click(_cancel_png_batch, inputs=single_cancel_id, outputs=single_status, queue=False)
@@ -7302,7 +7348,7 @@ def on_ui_tabs():
                         elem_id="llm_prompt_studio_model_id", scale=3,
                     )
                     discover_models = gr.Button("获取模型", elem_id="llm_prompt_studio_discover_models", scale=1)
-                api_key = gr.Textbox(label="API Key", placeholder="留空使用已保存的密钥", type="password")
+                api_key = gr.Textbox(label="API Key", placeholder="留空使用已保存的密钥", type="password", info="修改后移开焦点或按回车，自动保存配置和密钥。")
                 weights_path = gr.State(llm_settings["weights_path"])
                 model_version = gr.State(llm_settings["model_version"])
                 with gr.Group(elem_classes=["lps-model-advanced", "lps-settings-section"]):
@@ -7356,7 +7402,7 @@ def on_ui_tabs():
                             value=transform_settings["model"], allow_custom_value=True, scale=3,
                         )
                         transform_discover_models = gr.Button("获取模型", scale=1)
-                    transform_api_key = gr.Textbox(label="API Key", placeholder="留空使用已保存的密钥", type="password")
+                    transform_api_key = gr.Textbox(label="API Key", placeholder="留空使用已保存的密钥", type="password", info="修改后移开焦点或按回车，自动保存配置和密钥。")
                     with gr.Row(elem_classes=["lps-model-settings-row"]):
                         transform_temperature = gr.Number(label="温度", value=transform_settings["temperature"], minimum=0, maximum=2, step=0.05)
                         transform_top_p = gr.Number(label="Top P", value=transform_settings["top_p"], minimum=0, maximum=1, step=0.01)
@@ -7706,12 +7752,27 @@ def on_ui_tabs():
             _diversity_report_markdown,
             outputs=diversity_report,
         )
-        provider.change(
+        connection_inputs = [provider, endpoint, model, api_key, fallback_model, weights_path, model_version,
+                             temperature, timeout, max_tokens, send_temperature, retry_count,
+                             thinking_enabled, thinking_budget, reasoning_effort, top_p, top_k,
+                             fallback_provider, fallback_endpoint, fallback_api_key]
+        transform_connection_inputs = [transform_provider, transform_endpoint, transform_model, transform_api_key,
+                                       transform_temperature, transform_timeout, transform_max_tokens,
+                                       transform_send_temperature, transform_retry_count, transform_thinking_enabled,
+                                       transform_thinking_budget, transform_reasoning_effort,
+                                       transform_top_p, transform_top_k]
+        provider.input(
             _load_provider_settings, inputs=provider,
-            outputs=[endpoint, model, fallback_provider, fallback_endpoint, fallback_model, weights_path, model_version, temperature, timeout, max_tokens, send_temperature, retry_count, thinking_enabled, thinking_budget, reasoning_effort, test_status, top_p, top_k],
+            outputs=[endpoint, model, fallback_provider, fallback_endpoint, fallback_model, weights_path, model_version, temperature, timeout, max_tokens, send_temperature, retry_count, thinking_enabled, thinking_budget, reasoning_effort, test_status, top_p, top_k, api_key, fallback_api_key],
+        ).then(
+            _autosave_llm_settings, inputs=connection_inputs, outputs=test_status,
+            show_progress="hidden",
         )
         discover_models.click(
             _discover_models, inputs=[provider, endpoint, api_key, timeout], outputs=[model, test_status],
+        ).then(
+            _autosave_discovered_models, inputs=[test_status, *connection_inputs], outputs=test_status,
+            show_progress="hidden",
         )
         test.click(
             _test_connection,
@@ -7720,12 +7781,18 @@ def on_ui_tabs():
         )
         fallback_provider.input(
             _load_fallback_provider_settings, inputs=fallback_provider,
-            outputs=[fallback_endpoint, fallback_model, test_status],
+            outputs=[fallback_endpoint, fallback_model, test_status, fallback_api_key],
+        ).then(
+            _autosave_llm_settings, inputs=connection_inputs, outputs=test_status,
+            show_progress="hidden",
         )
         fallback_discover_models.click(
             _discover_fallback_model,
             inputs=[fallback_provider, fallback_endpoint, fallback_api_key, timeout],
             outputs=[fallback_model, test_status],
+        ).then(
+            _autosave_discovered_models, inputs=[test_status, *connection_inputs], outputs=test_status,
+            show_progress="hidden",
         )
         fallback_test.click(
             _test_fallback_connection,
@@ -7734,20 +7801,39 @@ def on_ui_tabs():
         )
         save_connection.click(
             _save_llm_settings,
-            inputs=[provider, endpoint, model, api_key, fallback_model, weights_path, model_version, temperature, timeout, max_tokens, send_temperature, retry_count, thinking_enabled, thinking_budget, reasoning_effort, top_p, top_k, fallback_provider, fallback_endpoint, fallback_api_key],
+            inputs=connection_inputs,
             outputs=[test_status, endpoint, model, fallback_provider, fallback_endpoint, fallback_model, weights_path, model_version],
         )
-        transform_provider.change(
+        connection_autosave_triggers = [
+            *[event for control in (endpoint, api_key, fallback_endpoint, fallback_model, fallback_api_key)
+              for event in (control.blur, control.submit)],
+            *[control.input for control in (model, temperature, timeout, max_tokens, send_temperature,
+                                            retry_count, thinking_enabled, thinking_budget, reasoning_effort,
+                                            top_p, top_k)],
+        ]
+        gr.on(
+            triggers=connection_autosave_triggers,
+            fn=_autosave_llm_settings, inputs=connection_inputs, outputs=test_status,
+            trigger_mode="always_last", show_progress="hidden",
+        )
+        transform_provider.input(
             _load_transform_provider_settings,
             inputs=transform_provider,
             outputs=[transform_endpoint, transform_model, transform_temperature, transform_top_p, transform_top_k,
                      transform_max_tokens, transform_timeout, transform_retry_count, transform_thinking_enabled,
-                     transform_thinking_budget, transform_reasoning_effort, transform_send_temperature, transform_status],
+                     transform_thinking_budget, transform_reasoning_effort, transform_send_temperature, transform_status,
+                     transform_api_key],
+        ).then(
+            _save_transform_llm_settings, inputs=transform_connection_inputs, outputs=transform_status,
+            show_progress="hidden",
         )
         transform_discover_models.click(
             _discover_transform_models,
             inputs=[transform_provider, transform_endpoint, transform_api_key, transform_timeout],
             outputs=[transform_model, transform_status],
+        ).then(
+            _autosave_discovered_transform_models, inputs=[transform_status, *transform_connection_inputs], outputs=transform_status,
+            show_progress="hidden",
         )
         transform_test.click(
             _test_transform_connection,
@@ -7758,21 +7844,31 @@ def on_ui_tabs():
             outputs=transform_status,
         )
         transform_clear_credentials.click(
-            _clear_llm_credentials,
+            _clear_llm_credential_input,
             inputs=[transform_provider, transform_endpoint],
-            outputs=transform_status,
+            outputs=[transform_status, transform_api_key],
         )
         transform_save.click(
             _save_transform_llm_settings,
-            inputs=[transform_provider, transform_endpoint, transform_model, transform_api_key,
-                    transform_temperature, transform_timeout, transform_max_tokens, transform_send_temperature,
-                    transform_retry_count, transform_thinking_enabled, transform_thinking_budget,
-                    transform_reasoning_effort, transform_top_p, transform_top_k],
+            inputs=transform_connection_inputs,
             outputs=transform_status,
         )
-        clear_credentials.click(_clear_llm_credentials, inputs=[provider, endpoint], outputs=test_status)
+        transform_connection_autosave_triggers = [
+            *[event for control in (transform_endpoint, transform_api_key)
+              for event in (control.blur, control.submit)],
+            *[control.input for control in (transform_model, transform_temperature, transform_timeout,
+                                            transform_max_tokens, transform_send_temperature, transform_retry_count,
+                                            transform_thinking_enabled, transform_thinking_budget,
+                                            transform_reasoning_effort, transform_top_p, transform_top_k)],
+        ]
+        gr.on(
+            triggers=transform_connection_autosave_triggers,
+            fn=_save_transform_llm_settings, inputs=transform_connection_inputs, outputs=transform_status,
+            trigger_mode="always_last", show_progress="hidden",
+        )
+        clear_credentials.click(_clear_llm_credential_input, inputs=[provider, endpoint], outputs=[test_status, api_key])
         fallback_clear_credentials.click(
-            _clear_llm_credentials, inputs=[fallback_provider, fallback_endpoint], outputs=test_status,
+            _clear_llm_credential_input, inputs=[fallback_provider, fallback_endpoint], outputs=[test_status, fallback_api_key],
         )
         ui.load(
             _load_active_connection_settings,

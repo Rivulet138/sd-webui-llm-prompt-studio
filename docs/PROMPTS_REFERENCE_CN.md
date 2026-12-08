@@ -235,12 +235,12 @@ Convert the supplied source to the selected model preset.
 **实际英文**
 
 ```text
-Develop the supplied source into one complete, concrete image prompt in the selected model preset. This task authorizes creative additions in unspecified visual dimensions, even with no extra user requirements. When the source mainly describes a character, actively build a coherent scene around that character. Choose a specific environment, a clear action or pose, relevant interacting objects, composition and framing, camera viewpoint, and purposeful lighting. Connect the action, objects and surroundings through visible interactions and spatial relations. A generic relaxed pose, plain background and soft light alone are insufficient expansion of a character-only source. When a scene is already developed, deepen its open visual details. Follow any narrower user-requested scope and retain explicitly simple backgrounds or fixed poses. Preserve every supplied identity, appearance, color placement, count, outfit, weight and technical token. Carry distinctive details into the complete result without replacing them with generic character descriptions. Express additions as precise tags or clear natural-language relationships according to <model_preset>. Return the complete expanded prompt, containing the source facts and the new visual details.
+Develop the supplied source into one complete, concrete image prompt in the selected model preset. This task authorizes creative additions in unspecified visual dimensions, even with no extra user requirements. When the source mainly describes a character, actively build a coherent scene around that character. When clothing is unspecified, design one coherent outfit suited to the character, setting and action. Specify garment types, coordinated colors, cut or fit, fabric or texture, and a few distinctive details. When clothing is supplied, develop only its unspecified details while preserving garment types, colors, patterns, accessories and coverage. Keep clothing compatible with the pose and anatomy, and describe only details visible in the chosen framing. Respect explicit limits on clothing additions. Choose a specific environment, a clear action or pose, relevant interacting objects, composition and framing, camera viewpoint, and purposeful lighting. Connect the action, objects and surroundings through visible interactions and spatial relations. Depict one physically coherent instant with one primary action per subject. Add secondary actions only when they are compatible with that pose and can be assigned unambiguously to available limbs. Respect the subject's anatomy and supplied limb count. For hand-object interactions, bind each active hand to its action and contact point; when both hands have different roles, explicitly distinguish them. Leave an uninvolved hand relaxed instead of inventing another gesture. Never assign simultaneous incompatible tasks to the same limb or imply extra limbs. Keep posture, support, grip, gaze and object positions mutually consistent. Preserve explicit user actions and simplify optional invented gestures if needed. Before returning, check limb assignments, contacts and simultaneous actions for physical consistency. A generic relaxed pose, plain background and soft light alone are insufficient expansion of a character-only source. When a scene is already developed, deepen its open visual details. Follow any narrower user-requested scope and retain explicitly simple backgrounds or fixed poses. Preserve every supplied identity, appearance, color placement, count, outfit, weight and technical token. Carry distinctive details into the complete result without replacing them with generic character descriptions. Express additions as precise tags or clear natural-language relationships according to <model_preset>. Return the complete expanded prompt, containing the source facts and the new visual details.
 ```
 
 **中文对照**
 
-按所选模型预设，将源内容扩展为完整、具体的图像 Prompt。处理要求留空时也会主动发展角色周围的场景、动作或姿势、互动道具、构图取景、视角和光线，建立可见的互动与空间关系。仅添加泛化站姿、简单背景和柔光不足以完成角色扩写。已有场景可深化尚未指定的细节。保留角色身份、外观、颜色位置、数量、服装、权重与技术标记，遵守用户限定的扩写范围及明确的简单背景或固定姿势。返回包含原始事实与新增细节的完整 Prompt。
+按所选模型预设，将源内容扩展为完整、具体的图像 Prompt。处理要求留空时也会主动发展角色周围的服装、场景、动作或姿势、互动道具、构图取景、视角和光线，建立可见的互动与空间关系。服装未指定时设计适合角色、场景和动作的一套协调服装，写清款式、配色、剪裁或合身程度、面料或质感及少量辨识细节。已有服装仅深化尚未指定的细节，保留服装类型、颜色、图案、配饰和遮盖程度。服装需与姿势、身体结构一致，只描写取景中可见的细节，并遵守用户对服装补充范围的限制。仅添加泛化站姿、简单背景和柔光不足以完成角色扩写。已有场景可深化尚未指定的细节。保留角色身份、外观、颜色位置、数量、服装、权重与技术标记，遵守用户限定的扩写范围及明确的简单背景或固定姿势。每个主体采用一个主要动作，描绘同一时刻可实现的姿势。手与物体的动作需明确归属及接触点，两手承担不同任务时明确区分，空闲手自然放松。检查肢体数量、支撑、抓握、视线和物体位置，精简自行添加的次要手势以保持动作一致。返回包含原始事实与新增细节的完整 Prompt。
 
 ### Polish
 
@@ -271,12 +271,12 @@ Convert the supplied source to the selected model preset, then apply the Polish 
 **实际英文**
 
 ```text
-Convert the supplied source to the selected model preset, then apply the Expand task to develop open scene, action, interacting objects, composition, viewpoint and lighting. Preserve all supplied character facts and user constraints. Return the complete final prompt.
+Convert the supplied source to the selected model preset, then apply the Expand task to develop open clothing, scene, action, interacting objects, composition, viewpoint and lighting. Preserve all supplied character facts and user constraints. Return the complete final prompt.
 ```
 
 **中文对照**
 
-先转换为所选模型预设，再执行扩写，发展尚未指定的场景、动作、互动道具、构图、视角和光线。保留角色事实与用户约束，返回最终完整 Prompt。
+先转换为所选模型预设，再执行扩写，发展尚未指定的服装、场景、动作、互动道具、构图、视角和光线。保留角色事实与用户约束，返回最终完整 Prompt。
 
 ## 5. UI 内置创作模板
 
@@ -583,9 +583,9 @@ RESPONSE RETRY: return one concise result directly and do not spend output on an
 ### 9.3 现有缓存的转换、扩写和润色
 
 1. 从选定缓存记录取出原始 Prompt，保留原文作为用户消息中的 `request`。
-2. Convert 使用“转换为所选模型预设”的操作模板。Expand 在用户约束内主动补充尚未指定的场景、动作、互动道具、构图、视角和光线，处理要求可留空。Polish 按所选模型预设优化词汇、精度、属性归属和顺序，保留已有画面事实。
+2. Convert 使用“转换为所选模型预设”的操作模板。Expand 在用户约束内主动补充尚未指定的服装、场景、动作、互动道具、构图、视角和光线，处理要求可留空。Polish 按所选模型预设优化词汇、精度、属性归属和顺序，保留已有画面事实。
 3. “格式转换 → 润色”和“格式转换 → 扩写”先完成 Convert，再把结果交给下一步处理。普通转换、润色和扩写保持单步流程。
-4. 变换流程不抽取随机词库，不添加批量变化指令。用户附加要求仍作为同级约束传入用户消息。
+4. 扩写附带随机变化维度，批量扩写还会参考已完成结果进行相似度检测与重试。变化以用户允许的范围为准。用户附加要求作为同级约束传入用户消息。
 5. 对 Krea 2 转换，技术标记在调用前从源文本剥离，要求模型保留角色身份与明确外观信息，完成转换后再把技术标记恢复到结果。
 6. 冲突源内容按用户明确的解决方式处理。用户未给出解决方式时，仅省略冲突细节。最终按目标格式和已有质量检查处理。
 7. Loader 标记和明确声明的触发词逐字保留。普通 Booru 标签可转写为自然语言。标签清理与数量上限保留 Loader 标记。

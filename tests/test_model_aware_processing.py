@@ -41,7 +41,7 @@ class ModelAwareProcessingTests(unittest.TestCase):
 
     def test_expansion_contract_develops_a_complete_scene_from_a_character(self):
         instruction = core.build_operation_instruction("Expand", "Krea 2").lower()
-        for dimension in ("scene", "action", "object", "composition", "viewpoint", "light"):
+        for dimension in ("clothing", "scene", "action", "object", "composition", "viewpoint", "light"):
             with self.subTest(dimension=dimension):
                 self.assertIn(dimension, instruction)
         self.assertIn("character", instruction)
@@ -65,6 +65,70 @@ class ModelAwareProcessingTests(unittest.TestCase):
         )
         self.assertIn("every output fact is supported by the source or user requirements", instruction)
         self.assertNotEqual(instruction, "polish the supplied source while preserving its meaning.")
+
+    def test_expansion_sends_clothing_design_and_preservation_rules(self):
+        sources = (
+            SOURCE,
+            SOURCE + " She wears a pale cream blouse with a mint ribbon and a brown skirt.",
+        )
+        for model, preset in MODEL_CASES:
+            for source in sources:
+                with self.subTest(model=model, source=source):
+                    api, calls = self.helpers.generation_api(candidate_for(preset, expanded=True))
+                    result, status = self.helpers.invoke(
+                        api, "Expand", source=source, base_model=model, preset=preset,
+                    )
+                    self.assertTrue(result, status)
+                    system = calls[0][4]
+                    for rule in (
+                        "When clothing is unspecified, design one coherent outfit",
+                        "suited to the character, setting and action",
+                        "garment types, coordinated colors, cut or fit, fabric or texture",
+                        "When clothing is supplied, develop only its unspecified details",
+                        "preserving garment types, colors, patterns, accessories and coverage",
+                        "Keep clothing compatible with the pose and anatomy",
+                        "only details visible in the chosen framing",
+                        "Respect explicit limits on clothing additions",
+                    ):
+                        self.assertIn(rule, system)
+                    self.assertEqual(user_payload(calls[0])["request"], source)
+
+    def test_expansion_sends_coherent_limb_and_action_rules_for_hand_interactions(self):
+        source = (
+            "A fox girl with aqua eyes and one white tail. "
+            "A blue butterfly rests on her outstretched fingertip. " + LOADER
+        )
+        for model, preset in MODEL_CASES:
+            with self.subTest(model=model, preset=preset):
+                api, calls = self.helpers.generation_api(candidate_for(preset, expanded=True))
+                result, status = self.helpers.invoke(
+                    api, "Expand", source=source, base_model=model, preset=preset,
+                )
+                self.assertTrue(result, status)
+                system = calls[0][4]
+                for rule in (
+                    "one physically coherent instant with one primary action per subject",
+                    "Respect the subject's anatomy and supplied limb count",
+                    "bind each active hand to its action and contact point",
+                    "when both hands have different roles, explicitly distinguish them",
+                    "Leave an uninvolved hand relaxed",
+                    "Never assign simultaneous incompatible tasks to the same limb or imply extra limbs",
+                    "Preserve explicit user actions and simplify optional invented gestures",
+                    "check limb assignments, contacts and simultaneous actions for physical consistency",
+                ):
+                    self.assertIn(rule, system)
+                self.assertEqual(user_payload(calls[0])["request"], source)
+
+    def test_expansion_adds_a_fresh_variation_direction_without_a_user_batch(self):
+        api, calls = self.helpers.generation_api(candidate_for("Krea 2 Natural", expanded=True))
+        api._expand_or_polish.__globals__["_independent_creative_directive"] = (
+            lambda **_kwargs: "Optional underused variation lenses: viewpoint and setting."
+        )
+        result, status = self.helpers.invoke(
+            api, "Expand", source=SOURCE, base_model="Krea 2", preset="Krea 2 Natural",
+        )
+        self.assertTrue(result, status)
+        self.assertIn("Optional underused variation lenses: viewpoint and setting.", calls[0][4])
 
     def test_character_only_expansion_uses_each_selected_preset_without_extra_requirements(self):
         for model, preset in MODEL_CASES:

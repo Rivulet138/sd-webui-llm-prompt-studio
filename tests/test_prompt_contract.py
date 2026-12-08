@@ -64,7 +64,7 @@ class OperationContractTests(unittest.TestCase):
 
     def test_instructions_stay_compact(self):
         for action, instruction in OPERATION_INSTRUCTIONS.items():
-            self.assertLess(len(instruction), 1800, action)
+            self.assertLess(len(instruction), 2600, action)
 
     def test_unknown_model_falls_back_to_the_shared_instruction(self):
         self.assertEqual(

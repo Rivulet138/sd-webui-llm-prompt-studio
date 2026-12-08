@@ -1,4 +1,5 @@
 """Standalone UI settings regressions with temporary stores and fake providers."""
+import ast
 import random
 import sys
 import tempfile
@@ -31,14 +32,21 @@ class LLMSettingsPersistenceTests(unittest.TestCase):
         self.database_path = self.root / "settings.db"
         self.db = StudioDB(self.database_path)
         self.credentials = CredentialStore(self.root / "credentials.json")
-        self.api = ui_functions(
+        self.api = self.settings_api(self.db, self.credentials)
+
+    def settings_api(self, database, credentials):
+        return ui_functions(
             "_coerce_bool", "_canonical_provider", "_connection_store",
             "_connection_settings", "_transform_llm_settings", "_credential_status",
-            "_save_llm_settings",
+            "_save_llm_settings", "_autosave_llm_settings",
+            "_autosave_discovered_models", "_autosave_discovered_transform_models",
             "_save_transform_llm_settings",
+            "_supports_top_k", "_fallback_status", "_load_provider_settings",
+            "_load_transform_provider_settings", "_load_fallback_provider_settings",
+            "_clear_llm_credentials", "_clear_llm_credential_input",
             constants=("DEFAULT_LLM_SETTINGS", "LLM_CONNECTION_SETTINGS_VERSION",
                        "TRANSFORM_LLM_SETTINGS_KEY", "TRANSFORM_LLM_SETTINGS_VERSION"),
-            DB=self.db, CREDENTIALS=self.credentials, PROVIDER_PROFILES=PROVIDER_PROFILES,
+            DB=database, CREDENTIALS=credentials, PROVIDER_PROFILES=PROVIDER_PROFILES,
             PROVIDER_VALUE_ALIASES={}, get_provider_profile=get_provider_profile,
             validate_endpoint=validate_endpoint, normalize_sampling=normalize_sampling,
             _safe_error=str, gr=SimpleNamespace(update=lambda **values: values),
@@ -111,6 +119,280 @@ class LLMSettingsPersistenceTests(unittest.TestCase):
             ),
             "processing-key",
         )
+
+    def test_custom_generation_and_fallback_settings_survive_restart(self):
+        result = self.api._save_llm_settings(
+            "OpenAI Compatible", "https://generation.example/v1", "custom-generator", "generation-key",
+            "custom-backup", "/models/custom.gguf", "custom-version", 0.45, 125, 12000,
+            False, 4, True, 2048, "high", 0.72, 37,
+            "OpenRouter", "https://backup.example/v1", "backup-key",
+        )
+        self.assertIn("生成配置已保存", result[0])
+
+        credentials = CredentialStore(self.credentials.path)
+        restored = self.settings_api(StudioDB(self.database_path), credentials)._connection_settings()
+        expected = {
+            "provider": "OpenAI Compatible", "endpoint": "https://generation.example/v1",
+            "model": "custom-generator", "fallback_provider": "OpenRouter",
+            "fallback_endpoint": "https://backup.example/v1", "fallback_model": "custom-backup",
+            "weights_path": "/models/custom.gguf", "model_version": "custom-version",
+            "temperature": 0.45, "timeout": 125, "max_tokens": 12000,
+            "send_temperature": False, "retry_count": 4, "thinking_enabled": True,
+            "thinking_budget": 2048, "reasoning_effort": "high", "top_p": 0.72, "top_k": 37,
+        }
+        self.assertEqual(restored, expected)
+        self.assertEqual(credentials.resolve("", restored["provider"], restored["endpoint"]),
+                         "generation-key")
+        self.assertEqual(credentials.resolve("", restored["fallback_provider"], restored["fallback_endpoint"]),
+                         "backup-key")
+
+    def test_custom_transform_settings_survive_restart_independently(self):
+        self.api._save_llm_settings(
+            "DeepSeek", "https://api.deepseek.com", "generation-model", "generation-key",
+            "", "", "", 1.0, 90, 8096, True, 2,
+        )
+        generation_before = self.db.get_setting("llm_connections_v2")
+        result = self.api._save_transform_llm_settings(
+            "OpenAI Compatible", "https://processing.example/v1", "custom-processor", "processing-key",
+            0.65, 175, 18000, False, 3, True, 4096, "medium", 0.81, 43,
+        )
+        self.assertIn("处理配置已保存", result)
+
+        reopened = StudioDB(self.database_path)
+        credentials = CredentialStore(self.credentials.path)
+        restored = self.settings_api(reopened, credentials)._transform_llm_settings()
+        self.assertEqual(restored, {
+            "provider": "OpenAI Compatible", "endpoint": "https://processing.example/v1",
+            "model": "custom-processor", "temperature": 0.65, "timeout": 175,
+            "max_tokens": 18000, "send_temperature": False, "retry_count": 3,
+            "thinking_enabled": True, "thinking_budget": 4096, "reasoning_effort": "medium",
+            "top_p": 0.81, "top_k": 43,
+            "fallback_provider": "", "fallback_endpoint": "", "fallback_model": "",
+        })
+        self.assertEqual(reopened.get_setting("llm_connections_v2"), generation_before)
+        self.assertEqual(credentials.resolve("", restored["provider"], restored["endpoint"]),
+                         "processing-key")
+
+    def test_blank_keys_preserve_generation_fallback_and_processing_credentials(self):
+        generation = [
+            "OpenAI Compatible", "https://generation.example/v1", "custom-generator", "generation-key",
+            "custom-backup", "", "", 0.45, 125, 12000, True, 4,
+            False, 0, "", 0.72, 37, "OpenRouter", "https://backup.example/v1", "backup-key",
+        ]
+        processing = [
+            "OpenAI Compatible", "https://processing.example/v1", "custom-processor", "processing-key",
+            0.65, 175, 18000, True, 3, False, 0, "", 0.81, 43,
+        ]
+        self.api._save_llm_settings(*generation)
+        self.api._save_transform_llm_settings(*processing)
+        generation[3] = generation[-1] = processing[3] = ""
+        generation[7] = 0.7
+        processing[4] = 0.8
+        result = self.api._save_llm_settings(*generation)
+        transform_result = self.api._save_transform_llm_settings(*processing)
+        self.assertIn("生成配置已保存", result[0])
+        self.assertIn("处理配置已保存", transform_result)
+
+        credentials = CredentialStore(self.credentials.path)
+        self.assertEqual(credentials.resolve("", "OpenAI Compatible", generation[1]), "generation-key")
+        self.assertEqual(credentials.resolve("", "OpenRouter", generation[-2]), "backup-key")
+        self.assertEqual(credentials.resolve("", "OpenAI Compatible", processing[1]), "processing-key")
+        restored = self.settings_api(StudioDB(self.database_path), credentials)
+        self.assertEqual(restored._connection_settings()["temperature"], 0.7)
+        self.assertEqual(restored._transform_llm_settings()["temperature"], 0.8)
+
+    def test_generation_autosave_returns_status_and_persists_custom_endpoint(self):
+        result = self.api._autosave_llm_settings(
+            "OpenAI Compatible", "https://generation.example/v1", "custom-generator", "generation-key",
+            "", "", "", 0.75, 100, 9000, True, 3,
+        )
+        self.assertIsInstance(result, str)
+        self.assertIn("生成配置已保存", result)
+        restored = self.settings_api(StudioDB(self.database_path), CredentialStore(self.credentials.path))
+        self.assertEqual(restored._connection_settings()["endpoint"], "https://generation.example/v1")
+        self.assertEqual(restored._connection_settings()["temperature"], 0.75)
+
+    def test_provider_selection_clears_entered_keys_and_preserves_stored_credentials(self):
+        self.credentials.save("OpenAI Compatible", "https://generation.example/v1", "generation-key")
+        self.api._save_llm_settings(
+            "OpenAI Compatible", "https://generation.example/v1", "custom-generator", "",
+            "", "", "", 1.0, 90, 8096, True, 2,
+        )
+        self.api._save_transform_llm_settings(
+            "OpenAI Compatible", "https://processing.example/v1", "custom-processor", "processing-key",
+            1.0, 90, 8096, True, 2,
+        )
+
+        generation = self.api._load_provider_settings("OpenAI Compatible")
+        processing = self.api._load_transform_provider_settings("OpenAI Compatible")
+        fallback = self.api._load_fallback_provider_settings("OpenAI Compatible")
+        disabled_fallback = self.api._load_fallback_provider_settings("")
+        self.assertEqual(generation[0], "https://generation.example/v1")
+        self.assertEqual(generation[-2:], ("", ""))
+        self.assertEqual(processing[0], "https://processing.example/v1")
+        self.assertEqual(processing[-1], "")
+        self.assertEqual(fallback[-1], "")
+        self.assertEqual(disabled_fallback[-1], "")
+        self.assertTrue(self.credentials.has_matching("OpenAI Compatible", generation[0]))
+        self.assertTrue(self.credentials.has_matching("OpenAI Compatible", processing[0]))
+
+    def test_discovered_generation_model_is_saved_with_original_status(self):
+        status = "已获取 3 个模型，也可手动填写 ID。"
+        result = self.api._autosave_discovered_models(
+            status, "OpenAI Compatible", "https://generation.example/v1", "discovered-generator",
+            "generation-key", "discovered-backup", "", "", 0.75, 100, 9000, True, 3,
+            False, 0, "", 0.85, 30, "OpenRouter", "https://backup.example/v1", "backup-key",
+        )
+        self.assertTrue(result.startswith(status))
+        self.assertIn("生成配置已保存", result)
+        credentials = CredentialStore(self.credentials.path)
+        restored = self.settings_api(StudioDB(self.database_path), credentials)._connection_settings()
+        self.assertEqual(restored["model"], "discovered-generator")
+        self.assertEqual(restored["fallback_model"], "discovered-backup")
+        self.assertEqual(credentials.resolve("", restored["provider"], restored["endpoint"]), "generation-key")
+        self.assertEqual(credentials.resolve("", restored["fallback_provider"], restored["fallback_endpoint"]),
+                         "backup-key")
+
+    def test_discovered_processing_model_is_saved_with_original_status(self):
+        status = "已获取 2 个处理模型，也可手动填写 ID。"
+        result = self.api._autosave_discovered_transform_models(
+            status, "OpenAI Compatible", "https://processing.example/v1", "discovered-processor",
+            "processing-key", 0.65, 175, 18000, True, 3, False, 0, "", 0.81, 43,
+        )
+        self.assertTrue(result.startswith(status))
+        self.assertIn("处理配置已保存", result)
+        credentials = CredentialStore(self.credentials.path)
+        restored = self.settings_api(StudioDB(self.database_path), credentials)._transform_llm_settings()
+        self.assertEqual(restored["model"], "discovered-processor")
+        self.assertEqual(restored["endpoint"], "https://processing.example/v1")
+        self.assertEqual(credentials.resolve("", restored["provider"], restored["endpoint"]), "processing-key")
+
+    def test_failed_model_discovery_preserves_error_without_saving(self):
+        generation_save = Mock()
+        processing_save = Mock()
+        api = ui_functions(
+            "_autosave_discovered_models", "_autosave_discovered_transform_models",
+            _autosave_llm_settings=generation_save,
+            _save_transform_llm_settings=processing_save,
+        )
+        for status in ("获取模型失败，连接超时。可手动填写模型 ID。", "获取备用模型失败，认证失败。", ""):
+            with self.subTest(status=status):
+                self.assertEqual(api._autosave_discovered_models(status, "unused"), status)
+                self.assertEqual(api._autosave_discovered_transform_models(status, "unused"), status)
+        generation_save.assert_not_called()
+        processing_save.assert_not_called()
+
+    def test_clear_credentials_clears_input_so_later_autosave_keeps_key_deleted(self):
+        values = [
+            "OpenAI Compatible", "https://generation.example/v1", "custom-generator", "generation-key",
+            "", "", "", 1.0, 90, 8096, True, 2,
+        ]
+        self.api._save_llm_settings(*values)
+        message, cleared_input = self.api._clear_llm_credential_input(values[0], values[1])
+        self.assertIn("已清除", message)
+        self.assertEqual(cleared_input, "")
+        values[3] = cleared_input
+        self.api._autosave_llm_settings(*values)
+        self.assertFalse(CredentialStore(self.credentials.path).has_matching(values[0], values[1]))
+
+
+class LLMSettingsEventTests(unittest.TestCase):
+    def setUp(self):
+        tree = ast.parse((ROOT / "scripts/prompt_studio_ui.py").read_text(encoding="utf-8"))
+        self.ui = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                       and node.name == "on_ui_tabs")
+
+    def test_autosave_triggers_capture_all_editable_settings_without_loading_events(self):
+        assignment_names = {
+            "connection_inputs", "transform_connection_inputs",
+            "connection_autosave_triggers", "transform_connection_autosave_triggers",
+        }
+        assignments = [node for node in ast.walk(self.ui) if isinstance(node, ast.Assign)
+                       and any(isinstance(target, ast.Name) and target.id in assignment_names
+                               for target in node.targets)]
+        assignments.sort(key=lambda node: node.lineno)
+        namespace = {
+            node.id: SimpleNamespace(blur=f"{node.id}.blur", submit=f"{node.id}.submit",
+                                     input=f"{node.id}.input")
+            for assignment in assignments for node in ast.walk(assignment)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+            and node.id not in {"control", "event"}
+        }
+        exec(compile(ast.Module(body=assignments, type_ignores=[]), "settings-events", "exec"), namespace)
+
+        generation_text = {"endpoint", "api_key", "fallback_endpoint", "fallback_model", "fallback_api_key"}
+        generation_controls = {"model", "temperature", "timeout", "max_tokens", "send_temperature",
+                               "retry_count", "thinking_enabled", "thinking_budget", "reasoning_effort",
+                               "top_p", "top_k"}
+        processing_text = {"transform_endpoint", "transform_api_key"}
+        processing_controls = {f"transform_{name}" for name in generation_controls}
+        for name, text_controls, input_controls in (
+            ("connection_autosave_triggers", generation_text, generation_controls),
+            ("transform_connection_autosave_triggers", processing_text, processing_controls),
+        ):
+            with self.subTest(triggers=name):
+                expected = {f"{control}.{event}" for control in text_controls for event in ("blur", "submit")}
+                expected.update(f"{control}.input" for control in input_controls)
+                self.assertEqual(set(namespace[name]), expected)
+
+    def test_autosave_updates_only_status_and_provider_selection_uses_user_input(self):
+        calls = [node for node in ast.walk(self.ui) if isinstance(node, ast.Call)]
+        expected = {
+            "_autosave_llm_settings": ("connection_inputs", "test_status", "connection_autosave_triggers"),
+            "_save_transform_llm_settings": (
+                "transform_connection_inputs", "transform_status", "transform_connection_autosave_triggers",
+            ),
+        }
+        found = set()
+        for call in calls:
+            if not (isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)
+                    and call.func.value.id == "gr" and call.func.attr == "on"):
+                continue
+            kwargs = {keyword.arg: keyword.value for keyword in call.keywords}
+            function = getattr(kwargs.get("fn"), "id", "")
+            if function in expected:
+                inputs, outputs, triggers = expected[function]
+                self.assertEqual(kwargs["inputs"].id, inputs)
+                self.assertEqual(kwargs["outputs"].id, outputs)
+                self.assertEqual(kwargs["triggers"].id, triggers)
+                found.add(function)
+        self.assertEqual(found, set(expected))
+
+        providers = {"provider", "transform_provider", "fallback_provider"}
+        events = {(call.func.value.id, call.func.attr) for call in calls
+                  if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)
+                  and call.func.value.id in providers}
+        for provider in providers:
+            self.assertIn((provider, "input"), events)
+            self.assertNotIn((provider, "change"), events)
+
+    def test_model_discovery_buttons_chain_conditional_autosave(self):
+        expected = {
+            "discover_models": ("_autosave_discovered_models", "test_status", "connection_inputs"),
+            "fallback_discover_models": ("_autosave_discovered_models", "test_status", "connection_inputs"),
+            "transform_discover_models": (
+                "_autosave_discovered_transform_models", "transform_status", "transform_connection_inputs",
+            ),
+        }
+        found = set()
+        for call in ast.walk(self.ui):
+            if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                    and call.func.attr == "then" and isinstance(call.func.value, ast.Call)):
+                continue
+            trigger = call.func.value.func
+            if not (isinstance(trigger, ast.Attribute) and trigger.attr == "click"
+                    and isinstance(trigger.value, ast.Name) and trigger.value.id in expected):
+                continue
+            name = trigger.value.id
+            function, status, inputs = expected[name]
+            self.assertEqual(call.args[0].id, function)
+            kwargs = {keyword.arg: keyword.value for keyword in call.keywords}
+            self.assertEqual(kwargs["outputs"].id, status)
+            self.assertEqual(kwargs["inputs"].elts[0].id, status)
+            self.assertIsInstance(kwargs["inputs"].elts[1], ast.Starred)
+            self.assertEqual(kwargs["inputs"].elts[1].value.id, inputs)
+            found.add(name)
+        self.assertEqual(found, set(expected))
 
 
 class TemplateDimensionTests(unittest.TestCase):

@@ -98,6 +98,7 @@ class CacheProcessApiTests(unittest.TestCase):
             _resolve_preset_model=lambda preset, model: (preset, model),
             PRESETS={"Krea 2"}, MODEL_PRESET_GUIDANCE={"Auto": ""},
             _inline_cache_transform=self.transform,
+            _independent_batch_directive=lambda position, recipe=None: f"variation-{position}",
         )
 
     def transform(self, source, action, preset, base_model, instruction, cancel_event, **settings):
@@ -148,6 +149,29 @@ class CacheProcessApiTests(unittest.TestCase):
         for settings in snapshots:
             self.assertEqual(settings["connection_settings"]["model"], "saved-transform-model")
             self.assertEqual(settings["system_override"], "saved supplement")
+
+    def test_api_expand_batch_gets_variation_directions_and_prior_results(self):
+        records = [
+            {"id": 1, "prompt": "same character", "_cache_source": "cache"},
+            {"id": 2, "prompt": "same character", "_cache_source": "cache"},
+        ]
+        self.api._api_cache_process.__globals__["_cache_process_records"] = Mock(return_value=records)
+        transform_calls = []
+
+        def transform(*args, **settings):
+            transform_calls.append(settings)
+            return f"expanded {len(transform_calls)}", "ok"
+
+        self.api._api_cache_process.__globals__["_inline_cache_transform"] = transform
+        self.api._api_cache_process({"action": "Expand"})
+        self.assertEqual(
+            [call["batch_directive"] for call in transform_calls],
+            ["variation-1", "variation-2"],
+        )
+        self.assertEqual(
+            [call["previous_outputs"] for call in transform_calls],
+            [[], ["expanded 1"]],
+        )
 
     def test_selected_scope_only_processes_requested_source_record(self):
         result = self.api._api_cache_process({
