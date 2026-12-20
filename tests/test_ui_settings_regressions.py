@@ -83,7 +83,7 @@ class LLMSettingsPersistenceTests(unittest.TestCase):
             "secret-key",
         )
 
-    def test_saved_custom_temperatures_survive_reload(self):
+    def test_saved_temperatures_survive_reload_without_migration_flags(self):
         self.db.set_setting("llm_connections_v2", {
             "version": 7,
             "active_provider": "DeepSeek",
@@ -93,12 +93,44 @@ class LLMSettingsPersistenceTests(unittest.TestCase):
             }},
         })
         self.db.set_setting("transform_llm_settings_v1", {
-            "provider": "DeepSeek", "endpoint": "https://api.deepseek.com",
+            "version": 1, "provider": "DeepSeek", "endpoint": "https://api.deepseek.com",
             "model": "deepseek-chat", "temperature": 0.55,
         })
 
         self.assertEqual(self.api._connection_settings()["temperature"], 0.35)
         self.assertEqual(self.api._transform_llm_settings()["temperature"], 0.55)
+        self.assertIsNone(self.db.get_setting("temperature_default_one_migrated"))
+
+        self.api._save_llm_settings(
+            "DeepSeek", "https://api.deepseek.com", "deepseek-chat", "", "", "", "",
+            0.35, 90, 8096, True, 2,
+        )
+        self.api._save_transform_llm_settings(
+            "DeepSeek", "https://api.deepseek.com", "deepseek-chat", "",
+            0.55, 90, 8096, True, 2,
+        )
+        restored = self.settings_api(StudioDB(self.database_path), CredentialStore(self.credentials.path))
+        self.assertEqual(restored._connection_settings()["temperature"], 0.35)
+        self.assertEqual(restored._transform_llm_settings()["temperature"], 0.55)
+
+    def test_obsolete_single_connection_is_ignored(self):
+        self.db.set_setting("llm_connection", {
+            "provider": "DeepSeek", "endpoint": "https://old.example/v1",
+            "model": "old-model", "temperature": 0.2,
+        })
+        settings = self.api._connection_settings()
+        self.assertEqual((settings["provider"], settings["endpoint"], settings["model"]), ("", "", ""))
+        self.assertEqual(settings["temperature"], 1.0)
+        self.assertIsNone(self.db.get_setting("temperature_default_one_migrated"))
+
+    def test_explicit_token_limit_is_preserved_without_version_migration(self):
+        for limit in (0, 1024, 4096):
+            with self.subTest(limit=limit):
+                stored = {"version": 1, "active_provider": "DeepSeek",
+                          "providers": {"DeepSeek": {"max_tokens": limit}}}
+                self.db.set_setting("llm_connections_v2", stored)
+                self.assertEqual(self.api._connection_settings()["max_tokens"], limit)
+                self.assertEqual(self.db.get_setting("llm_connections_v2"), stored)
 
     def test_transform_save_persists_provider_parameters_and_matching_api_key(self):
         result = self.api._save_transform_llm_settings(

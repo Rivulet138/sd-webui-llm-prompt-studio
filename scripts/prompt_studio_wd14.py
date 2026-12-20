@@ -302,16 +302,5 @@ def interrogate_image_detailed(image, model_path, threshold=0.35, character_thre
     return _TAGGER.interrogate_detailed(image, model_path, threshold, character_threshold)
 
 
-def interrogate_local(image, model_path, threshold=0.35, character_threshold=0.85):
-    try:
-        tags = interrogate_image(image, model_path, threshold, character_threshold)
-        family = "CL Tagger" if _paired_model(model_path)[1].suffix == ".json" else "WD14"
-        return tags, f"本地 {family} · {len(tags.split(', ')) if tags else 0} 个标签"
-    except ImportError as exc:
-        return "", f"内置反推缺少本地运行依赖：{exc}"
-    except Exception as exc:
-        return "", f"本地反推识别失败：{exc}"
-
-
 def unload_local_model():
     return _TAGGER.unload()

@@ -66,7 +66,7 @@ function harness(options = {}) {
     const context = vm.createContext({ window, document, console, onAfterUiUpdate: fn => afterUiUpdateCallbacks.push(fn), setTimeout: nativeTimer, clearTimeout, setInterval, clearInterval, Blob, Event: DomEvent, AbortController, HTMLInputElement: Control, HTMLTextAreaElement: Control });
     const instrumented = source.replace(
         /\}\)\(\);\s*$/,
-        "window.__probe = { waitForForgeGeneration: (...args) => waitForForgeGeneration(...args), renderServerQueue: (...args) => renderServerQueue(...args), installNativeSubmitBridges, runForgeGeneration, isForgeBusy, wait, enablePluginKeepAlive, serverQueueRowsHtml, watchServerQueue, studioFetch, setStudioFetch: fn => { studioFetch = fn; }, beginInlineRun, generateInlinePrompt, generateAutoLoopPrompt, requestPromptApi, requestNativeCacheContext, commitInlineCacheCursor, handleNativeGenerate, nativeCacheConfig, startLinkedRun, syncCacheCursor, restoreNativeCacheState: (...args) => restoreNativeCacheState(...args), installNativeCacheState: () => installNativeCacheState(), setForgeRunner: fn => { runForgeGeneration = fn; } };\n})();",
+        "window.__probe = { removePromptOverlap, composePrompt, waitForForgeGeneration: (...args) => waitForForgeGeneration(...args), renderServerQueue: (...args) => renderServerQueue(...args), installNativeSubmitBridges, runForgeGeneration, isForgeBusy, wait, enablePluginKeepAlive, serverQueueRowsHtml, watchServerQueue, studioFetch, setStudioFetch: fn => { studioFetch = fn; }, beginInlineRun, generateInlinePrompt, requestPromptApi, requestNativeCacheContext, commitInlineCacheCursor, handleNativeGenerate, nativeCacheConfig, startLinkedRun, syncCacheCursor, restoreNativeCacheClaim, restoreNativeCacheState: (...args) => restoreNativeCacheState(...args), installNativeCacheState: () => installNativeCacheState(), setForgeRunner: fn => { runForgeGeneration = fn; } };\n})();",
     );
     assert.notEqual(instrumented, source);
     vm.runInContext(instrumented, context, { filename: "llm_prompt_studio_auto_loop.js" });
@@ -188,7 +188,7 @@ function tokenControl(h, id, values) {
     h.nodes.set(id, host);
 }
 
-test("inline and auto-loop generation send the current combined model preset", async () => {
+test("inline generation and public inlineOnce send the current combined model preset", async () => {
     const bodies = [];
     const h = harness({ fetch: async (url, options) => {
         bodies.push({ url, body: JSON.parse(options.body) });
@@ -206,8 +206,12 @@ test("inline and auto-loop generation send the current combined model preset", a
         return response({ prompt: "one cat" });
     } });
     valueControl(h2, "llm_prompt_studio_model_preset", "Flux Natural");
-    const autoRun = h2.test.beginInlineRun("txt2img", "txt2img");
-    await h2.test.generateAutoLoopPrompt({ request: "scene", modelPreset: "stale" }, autoRun);
+    valueControl(h2, "img2img_prompt", "base prompt");
+    const prompt = h2.nodes.get("img2img_prompt").children[0];
+    await h2.window.llmPromptStudioAutoLoop.inlineOnce({ slot: "img2img", request: "scene", modelPreset: "stale", writeMode: "replace" });
+    assert.equal(prompt.value, "one cat");
+    assert.equal(bodies[1].url, "/llm-prompt-studio/v1/inline-generate");
+    assert.equal(bodies[1].body.slot, "img2img");
     assert.equal(bodies[1].body.model_preset, "Flux Natural");
 });
 
@@ -879,6 +883,9 @@ test("native completion or browser failure discards queued clicks without rollin
         assert.equal(activeRun.busy, false);
         assert.equal(form.cache_cursor.value, "99");
         assert.equal(JSON.parse(h.storage.get("llm_prompt_studio_cache_cursors_v1"))["txt2img:cache"], 99);
+        assert.equal(h.test.syncCacheCursor("txt2img", "processed_cache"), 17);
+        assert.equal(h.test.syncCacheCursor("txt2img", "cache"), 99,
+            "switching cache sources must keep the committed cursor visible");
         assert.equal(calls.length, 1, "no completion acknowledgement or extra prepare");
         if (fail) assert.match(h.nodes.get("llm_prompt_studio_txt2img_inline_loop_status").innerHTML, /browser timeout.*缓存游标已推进/);
     }
@@ -1079,16 +1086,64 @@ test("native generation restores claims and finishes linked runs", () => {
     assert.match(handleNativeGenerate[1], /finally\s*\{[\s\S]*finishLinkedRun\(run\)/);
 });
 
-test("programmatic prompt writes synchronize linked-run state", () => {
-    assert.match(source, /function notifyPromptProgrammaticChange\(slot, value\)/);
-    assert.match(source, /function writePrompt\(prompt, target, mode, basePrompt = ""\)\s*\{[\s\S]*setValue\(`\$\{target\}_prompt`, next\);\s*notifyPromptProgrammaticChange\(target, next\);/);
-    assert.match(source, /setValue\(`\$\{slot\}_prompt`, next\);\s*notifyPromptProgrammaticChange\(slot, next\);/);
+test("public inlineOnce emits prompt events and synchronizes a linked run started during the request", async () => {
+    for (const slot of ["txt2img", "img2img"]) {
+        let linkedRun;
+        const h = harness({ fetch: async () => {
+            linkedRun = h.test.startLinkedRun({ slot, source: "cache" });
+            linkedRun.promptEdited = true;
+            return response({ prompt: "one cat" });
+        } });
+        valueControl(h, `${slot}_prompt`, "base prompt");
+        const prompt = h.nodes.get(`${slot}_prompt`).children[0];
+        const events = [];
+        prompt.addEventListener("input", () => events.push("input"));
+        prompt.addEventListener("change", () => events.push("change"));
+        const result = await h.window.llmPromptStudioAutoLoop.inlineOnce({ slot, writeMode: "append_end" });
+        assert.match(result, /Prompt 已写入/);
+        assert.equal(prompt.value, "base prompt, one cat");
+        assert.deepEqual(events, ["input", "change"]);
+        assert.equal(linkedRun.basePrompt, prompt.value);
+        assert.equal(linkedRun.lastWrittenPrompt, prompt.value);
+        assert.equal(linkedRun.promptEdited, false);
+    }
+});
+
+test("native claim restoration synchronizes linked-run state for both slots", async () => {
+    for (const slot of ["txt2img", "img2img"]) {
+        const h = harness({ fetch: async () => response({
+            token: "a".repeat(32), count: 1, after_id: 0, next_cursor: 1, cache_state: snapshot(),
+        }) });
+        valueControl(h, `${slot}_prompt`, "base prompt");
+        const prompt = h.nodes.get(`${slot}_prompt`).children[0];
+        const config = { slot, source: "cache", writeMode: "append_end" };
+        const run = h.test.startLinkedRun(config);
+        await h.test.requestNativeCacheContext(config, run);
+        assert.equal(prompt.value, "base prompt", "prepare keeps the claim out of the textbox");
+        assert.ok(run.nativeClaimSuffix);
+        // Simulate a stale claim replayed into the textbox by Gradio.
+        prompt.value = run.nativeClaimPrompt;
+        run.basePrompt = "outdated base";
+        run.lastWrittenPrompt = "outdated write";
+        run.promptEdited = true;
+        assert.equal(h.test.restoreNativeCacheClaim(run), true);
+        assert.equal(prompt.value, "base prompt");
+        assert.equal(run.basePrompt, "base prompt");
+        assert.equal(run.lastWrittenPrompt, "base prompt");
+        assert.equal(run.promptEdited, false);
+        assert.equal(run.nativeClaimSuffix, "");
+        assert.equal(run.nativeClaimPrompt, "");
+        assert.equal(h.test.restoreNativeCacheClaim(run), false);
+    }
 });
 
 test("inline controls retain their public cancellation API", () => {
     const h = harness();
     assert.equal(typeof h.window.llmPromptStudioAutoLoop.inlineOnce, "function");
     assert.equal(typeof h.window.llmPromptStudioAutoLoop.cancelInline, "function");
+    assert.deepEqual(Object.keys(h.window.llmPromptStudioAutoLoop).sort(), [
+        "cancelInline", "inlineOnce", "readTxt2imgSettings", "syncCacheCursor", "watchServerQueue",
+    ]);
 });
 
 
@@ -1817,4 +1872,34 @@ test("busy native Generate clicks coalesce before reading settings or replacing 
     assert.deepEqual(h.queries, ["#llm_prompt_studio_txt2img_inline_loop_status"]);
     assert.equal(generate.clicks || 0, 0);
     assert.match(html, /下次 Generate 已排队/);
+});
+
+
+test("fixed prompt overlap follows the shared Python/browser contract", () => {
+    const h = harness();
+    const cases = JSON.parse(fs.readFileSync(path.join(__dirname, "prompt_overlap_cases.json"), "utf8"));
+    for (const item of cases) {
+        assert.equal(h.test.removePromptOverlap(item.source, item.generated), item.expected, item.name);
+        assert.equal(h.test.composePrompt(item.source, item.generated, "replace"), item.generated.trim(), item.name);
+    }
+});
+
+
+test("fixed prompt composition preserves write modes and technical tokens", () => {
+    const h = harness();
+    const base = "(blue_eyes:1.35), <lora:fox:0.80>, 1girl";
+    const generated = "blue eyes, <lora:fox:0.80>, 1girl, smiling";
+    assert.equal(h.test.composePrompt(base, generated, "append_end"), base + ", smiling");
+    assert.equal(h.test.composePrompt(base, generated, "append_start"), "smiling, " + base);
+    assert.equal(h.test.composePrompt(base, base, "append_end"), base);
+    assert.equal(h.test.composePrompt(base + ", {{LLM}}", generated, "marker", "{{LLM}}"), base + ", smiling");
+    assert.throws(() => h.test.composePrompt(base, generated, "marker", "{{LLM}}"), /Prompt/);
+    assert.equal(h.test.composePrompt(base, generated, "replace"), generated);
+});
+
+
+test("marker composition replaces all occurrences literally, including empty deltas", () => {
+    const h = harness();
+    assert.equal(h.test.composePrompt("masterpiece, {{LLM}} / {{LLM}}", "masterpiece, $& cat", "marker"), "masterpiece, $& cat / $& cat");
+    assert.equal(h.test.composePrompt("{{LLM}} / {{LLM}}", "", "marker"), " / ");
 });

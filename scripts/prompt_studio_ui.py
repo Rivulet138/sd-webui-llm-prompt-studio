@@ -47,7 +47,7 @@ from prompt_studio_core import (
     build_system_prompt, build_user_message, build_operation_instruction, call_llm, get_provider_profile, is_sfw_output,
     LLMRequestError, discover_provider_models,
     discover_ranbooru_cache, load_ranbooru_cache, process_tags, canonicalize_booru_tags,  # noqa: F401 - dynamically resolved for optional tag canonicalization
-    regional_format, validate_endpoint, normalize_sampling, _cosine, _tokens,
+    regional_format, validate_endpoint, normalize_sampling, _cosine, _tokens, remove_prompt_overlap,
     prompt_constraint_conflicts,  # noqa: F401 - dynamically resolved for optional constraint checks
     prompt_constraint_violations,  # noqa: F401 - dynamically resolved for optional constraint checks
 )
@@ -123,8 +123,7 @@ DEFAULT_LLM_SETTINGS = {
     "model_version": "",
 }
 LLM_CONNECTION_SETTINGS_VERSION = 7
-PROCESSED_CACHE_INFERENCE_SETTINGS_VERSION = 1
-TRANSFORM_LLM_SETTINGS_VERSION = 1
+TRANSFORM_LLM_SETTINGS_VERSION = 2
 TRANSFORM_LLM_SETTINGS_KEY = "transform_llm_settings_v1"
 MAX_SERVER_QUEUE_REQUESTS = 5000
 SERVER_QUEUE_PENDING_TTL = 6 * 60 * 60
@@ -132,6 +131,7 @@ GENERAL_CREATIVE_REQUEST_TEMPLATE = """围绕原始 Prompt 的核心主体，创
 
 必须保留：主体身份、用户明确固定的特征与限制，以及固定 Prompt 里的权重与技术标记。
 只在用户明确允许变化的维度内创作；保留已指定的场景、服装、道具、时间、天气与光线。未指定的维度无需填充，不添加无关元素。
+画面位置与合理性：说明主体、关键道具和环境线索相对画框及彼此的位置，必要时说明前后、左右、接触、支撑和遮挡。检查比例、透视、动作、场景结构、天气与光线是否协调；避免穿模、无支撑漂浮、意外遮挡主体或物品与场景冲突。发现冲突时删减自行添加的细节，保留用户固定事实。
 每条只写一个画面：不写分镜、拼图、多面板，也不写备选方案。
 批量要求：仅在允许变化的维度内区分各条；无法有意义地区分时保持简洁，不为避免重复而添加场景或道具。
 长度与格式：遵守当前输出预设的格式和字段顺序，按实际内容决定长度；不新增风格、媒介、画质或艺术家词。
@@ -141,6 +141,7 @@ KEMONOMIMI_TEMPLATE = """围绕原始 Prompt 生成一条可直接用于扩散�
 共同方向：只描写一个可见角色和一个完整瞬间。表现二次元可爱萌系的小萝莉气质：圆润幼态的脸颊、清澈大眼、小巧鼻口、娇小而自然的身形，避免写实成人脸、成熟身材和夸张Q版比例。保留人类面部与四肢，以柔软兽耳和符合物种的尾巴体现特征，不变成动物头或全身覆毛；固定 Prompt 的明确设定优先。
 物种一致：原始 Prompt 已指定猫、狐、兔或幻想种族时严格保留；未指定时每条只选择一种。不混搭耳形、尾巴和其他物种特征，不机械添加尾巴；龙角、翅膀、鳞片等仅在明确的幻想种族设定中使用，不随机附加给普通兽耳角色。
 造型与画面：完整得体的服装，避免性化或成人化表达；一套服装只围绕一个主题，如和服与花簪，或衬衫与背带裙，不把多套风格和饰品混穿。人物占据主要画面，脸与兽耳清晰可读，尾巴自然连接身体，不遮住面部；手势与身体重心合理，手、道具与视线的关系明确。
+画面位置与合理性：明确角色在画面中的主要位置，以及关键道具和环境相对角色、画框及彼此的位置；需要时说明物品由哪只手拿、放在哪里、位于人物前后左右，或与何处接触和受何处支撑。检查比例、透视、景深、遮挡、动作、场景结构和光影是否协调；避免无支撑漂浮、物件穿过身体或场景结构、意外遮挡脸手尾巴，以及道具与动作或环境冲突。冲突时简化自行添加的细节，保留用户固定事实。只写有助于读懂画面的空间关系，不强迫每件物品都标注坐标或前中后景。
 每条只需写清：主体外观、服装、一个清晰动作、一个表情或视线、一个连贯场景，以及服务主体的构图信息。场景可以是生活空间或符合角色设定的幻想地点；背景围绕同一主题，用一两处环境线索衬托人物，不能抢主体。最多一个关键道具，只有在确实有互动时才加入；时间、天气、光线、材质和空间层次按需补足，不强行填写前景/中景/背景，也不把背景写成物品清单。
 只写一个完整画面：避免额外角色、无依据漂浮物、复杂世界观、叙事设定、分镜、拼图、多面板、道具堆砌和互不相关的元素。
 优先级：固定 Prompt、用户要求与安全限制优先，新增内容不得覆盖或改变它们。
@@ -150,6 +151,7 @@ Never echo the source Prompt twice.
 When FIXED PROMPT is non-empty it is immutable source text: return ONLY one concise English expansion to append after it, never a rewritten or repeated source prompt.
 Do not alter, translate, duplicate or include any technical token (for example <lora:...>) or trigger word from the fixed prompt; those are excluded from semantic variation.
 Vary only aspects explicitly open to variation in the user's request, without contradicting the fixed text. Do not add unrelated subjects, props, settings, weather or lighting merely for variety.
+When adding a key object or scene detail, state its useful placement and contact or support relation to the subject or setting. Check that additions do not conflict with the fixed prompt, action, scene geometry, scale, perspective or intentional visibility; omit optional details that would create an incoherent image.
 When FIXED PROMPT is empty, return one complete, directly usable English image prompt that follows the user's request.
 Either way: prompt text only — no title, explanation, analysis, alternatives or meta commentary."""
 _COMPLETE_PROMPT_CONTRACT = (
@@ -159,13 +161,13 @@ _RUNTIME_PROMPTS = {
     "inline": INLINE_DELTA_DIRECTIVE,
     "batch": (
         _COMPLETE_PROMPT_CONTRACT + " "
-        "Optional variation lenses: {lenses}. Use only lenses allowed by the request. "
+        "Optional variation lenses: {lenses}. Use only when compatible with fixed facts, actions and setting and allowed by the request; otherwise omit. "
         "Prefer distinct compatible choices when possible; if no meaningful variation is allowed, stay concise. "
         "独立请求标识: {nonce}."
     ),
     "inline_batch": (
         "Independent single-image inline request. " + _COMPLETE_PROMPT_CONTRACT + " "
-        "Optional underused variation lenses: {lenses}. Use a lens only if the request permits that dimension; do not introduce unrelated elements for variety. "
+        "Optional underused variation lenses: {lenses}. Use only when compatible with fixed facts, actions and setting and allowed by the request; otherwise omit. "
         "Use static vocabulary only as a reference. Independent request id: {nonce}."
     ),
     "recipe": (
@@ -174,9 +176,9 @@ _RUNTIME_PROMPTS = {
         "identity, clothing, LoRA and explicit user constraints exactly as supplied. If a listed "
         "item is unrelated, adds clutter, or contradicts the fixed source or an explicit requirement, "
         "drop that item without replacement instead of changing the fixed content:\n{items}\n"
-        "Keep the result inside this profile's length budget, and never introduce art-style, "
+        "Use only as much detail as the image request needs, and never pad to a word count or introduce art-style, "
         "medium, quality or artist words (for example masterpiece, best quality, 8k, artstation, "
-        "octane, cinematic lighting, or any artist or studio name): they compete with the "
+        "octane, or any artist or studio name): they compete with the "
         "checkpoint instead of describing the picture."
     ),
     "coverage.generate": (
@@ -235,7 +237,7 @@ _PROMPT_RULE_CHOICES = [
         ("转换并润色", "ConvertThenPolish"), ("转换并扩展", "ConvertThenExpand"),
     ]),
     ("保真规则", "faithful_edit"), ("SFW", "safety.SFW"), ("NSFW", "safety.NSFW"),
-    ("参考示例", "format_examples"), ("追加生成", "inline"),
+    ("追加生成", "inline"),
     ("批量生成", "batch"), ("批量追加", "inline_batch"), ("批量处理", "batch.process"),
     ("词库配方", "recipe"), ("生成去重", "coverage.generate"), ("处理去重", "coverage.process"),
     ("生成重试 · 重复", "retry.generate.diversity"),
@@ -430,11 +432,7 @@ _VARIATION_DIMENSIONS = (
     "daily-life activity and visible context",
     "silhouette and movement direction",
 )
-_BATCH_VARIATION_FOCI = _VARIATION_DIMENSIONS  # Backward-compatible test/API name; selection is no longer cyclic.
 _MIN_INDEPENDENT_BATCH_TEMPERATURE = 1.25
-_MAX_BATCH_SIMILARITY = 0.62
-_MIN_DISTINCTIVE_OVERLAP = 0.40
-_MIN_DISTINCTIVE_COMMON = 4
 _MAX_DIVERSITY_RETRIES = 3
 _MAX_RESPONSE_RETRIES = 1
 _DIVERSITY_MEMORY_SIZE = 64
@@ -469,7 +467,6 @@ _DIVERSITY_SETTINGS_DEFAULTS = {
 _RECENT_BATCH_OUTPUTS: dict[str, list[str]] = {}
 _RECENT_BATCH_OUTPUTS_LOCK = threading.Lock()
 _BATCH_CONTEXT = threading.local()
-_INDEPENDENT_CREATIVE_FOCI = _VARIATION_DIMENSIONS
 _INSPIRATION_TOPIC_POOL = (
     "日常生活", "校园时光", "节庆活动", "奇幻冒险", "科幻探索", "自然观察",
     "室内静物", "城市夜景", "旅行见闻", "运动瞬间", "职业场景", "传统文化",
@@ -555,26 +552,12 @@ def _distinctive_tokens(text: str, stable_source: str = "") -> set[str]:
     }
 
 
-def _prompt_similarity(left: str, right: str, stable_source: str = "") -> float:
-    """Measure content overlap without requiring an embedding service."""
-    stable = _canonical_diversity_tokens(stable_source)
-    return _cosine(_canonical_diversity_tokens(left) - stable, _canonical_diversity_tokens(right) - stable)
-
-
 def _canonical_diversity_tokens(text: str):
     tokens = _tokens(text)
     normalized = Counter()
     for token, count in tokens.items():
         normalized[_DIVERSITY_CONCEPT_ALIASES.get(token, token)] += count
     return normalized
-
-
-def _distinctive_overlap(left: str, right: str, stable_source: str = "") -> float:
-    left_tokens = _distinctive_tokens(left, stable_source)
-    right_tokens = _distinctive_tokens(right, stable_source)
-    if not left_tokens or not right_tokens:
-        return 0.0
-    return len(left_tokens & right_tokens) / max(1, min(len(left_tokens), len(right_tokens)))
 
 
 def _is_diversity_duplicate(left: str, right: str, stable_source: str = "", threshold: float | None = None) -> bool:
@@ -630,14 +613,6 @@ def _recent_diverse_outputs(source: str, limit: int = _DIVERSITY_REFERENCE_LIMIT
         return list(_RECENT_BATCH_OUTPUTS.get(key, [])[-max(1, int(limit or 1)):])
 
 
-def _diversity_exclusion_terms(source: str, limit: int = _DIVERSITY_LEDGER_LIMIT) -> list[str]:
-    _load_diversity_memory()
-    key = _diversity_memory_key(source)
-    with _RECENT_BATCH_OUTPUTS_LOCK:
-        previous = list(_RECENT_BATCH_OUTPUTS.get(key, []))
-    return _diversity_exclusion_terms_from_outputs(previous, source, limit)
-
-
 def _diversity_int(value: Any, default: int, lower: int, upper: int) -> int:
     try:
         parsed = int(float(value))
@@ -691,18 +666,6 @@ _DIVERSITY_CONTROL_KEYS = (
     "recipe_enabled", "recipe_dimensions", "retry_limit", "similarity_threshold",
     "memory_enabled", "batch_temperature_floor", "source_fold_duplicates",
 )
-_PROMPT_LAYER_NOTE = """提示词由用户要求和目标模型预设共同决定，各部分职责如下：
-
-1. **用户图像请求与附加要求**：决定画面内容、风格和固定细节，是内容判断的依据。
-2. **模型预设**：统一决定语言、标签体系、格式、顺序、目标模型惯例、权重和质量锚点处理方式。
-3. **操作类型**：选择生成、转换、扩展或润色；具体任务边界由操作决定。
-4. **System Prompt**：按当前预设与模型分别保存，与模型预设及运行规则共同组成系统提示词。
-5. **词库与格式示例**：提供可选词汇或格式参考，不提供新的画面指令。
-6. **批次与安全设置**：只在对应模式启用时生效，不能覆盖用户明确要求。
-
-补充编辑区留空即可使用内置预设，无需复制其中的规则。"""
-
-
 def _save_diversity_settings(
     recipe_enabled, recipe_dimensions, retry_limit, similarity_threshold,
     memory_enabled, batch_temperature_floor, source_fold_duplicates,
@@ -1099,11 +1062,6 @@ def _recipe_directive_block(recipe: Iterable[tuple[str, str, str]] | None) -> st
 
 _PNG_BATCH_CANCEL_EVENTS: dict[str, threading.Event] = {}
 _PNG_BATCH_CANCEL_LOCK = threading.Lock()
-# Backward-compatible test/integration handle. New UI jobs use their own
-# tokenized events; callers that only clear this legacy event remain harmless.
-_PNG_BATCH_CANCEL = threading.Event()
-
-
 def _png_batch_cancel_event(cancel_id: str = "") -> tuple[str, threading.Event]:
     """Return the cancellation event for one UI job token."""
     key = str(cancel_id or "").strip() or f"direct:{threading.get_ident()}"
@@ -1390,6 +1348,17 @@ def _server_queue_job_active(job: dict[str, Any]) -> bool:
     return DB.server_queue_job_is_active(job.get("id", ""), job.get("claim_token"))
 
 
+def _server_queue_worker_should_stop() -> bool:
+    """Stop an idle consumer only after synchronizing with concurrent enqueues."""
+    global _SERVER_QUEUE_THREAD
+    with _SERVER_QUEUE_START_LOCK:
+        if DB.has_pending_server_queue_jobs():
+            return False
+        if _SERVER_QUEUE_THREAD is threading.current_thread():
+            _SERVER_QUEUE_THREAD = None
+        return True
+
+
 def _server_queue_worker() -> None:
     batch_histories: dict[str, list[str]] = {}
     batch_lenses: dict[str, set[str]] = {}
@@ -1412,8 +1381,11 @@ def _server_queue_worker() -> None:
                 idle_since = time.monotonic()
             idle_for = time.monotonic() - idle_since
             if idle_for >= 30.0:
-                LOGGER.info("server queue worker stopped after idle timeout")
-                return
+                if _server_queue_worker_should_stop():
+                    LOGGER.info("server queue worker stopped after idle timeout")
+                    return
+                idle_since = None
+                continue
             _SERVER_QUEUE_WAKE.wait(min(1.0, 30.0 - idle_for))
             _SERVER_QUEUE_WAKE.clear()
             continue
@@ -1564,18 +1536,6 @@ def _server_queue_html(snapshot: dict[str, Any]) -> str:
             "</div>"
         )
     return "".join(rows) or "<div class='lps-auto-loop-empty'>暂无服务端队列记录。</div>"
-
-
-def _server_queue_start_ui(source_text: str, target: str, generation_settings=None):
-    try:
-        snapshot = _enqueue_server_queue({
-            "source_text": source_text,
-            "target": target,
-            "config": {"generation_settings": _parse_generation_settings(generation_settings)},
-        })
-        return snapshot["batch_id"], snapshot["status"], _server_queue_html(snapshot)
-    except Exception as error:
-        return "", f"服务端队列提交失败：{_safe_error(error)}", ""
 
 
 def _server_queue_refresh_ui(batch_id: str):
@@ -1822,87 +1782,24 @@ def _save_workflow_values(updates: dict[str, Any]) -> str:
     return "参数已保存，工作室和内嵌面板下次自动恢复。"
 
 
-def _save_workflow_settings(
-    preset, system_override, base_model, safety, nsfw_injection, user_instruction,
-    structured_mode, region_count, remove_bad, remove_terms, shuffle, spaces, max_tags,
-    save_score, cache_result,
-    batch_skip_existing, batch_skip_failed,
-    wd_endpoint, wd_model, wd_threshold, wildcard_path,
-):
-    return _save_workflow_values({
-        "preset": _canonical_preset(preset), "system_override": system_override,
-        "base_model": _canonical_base_model(base_model),
-        "safety": safety, "nsfw_injection": nsfw_injection, "user_instruction": user_instruction,
-        "structured_mode": _canonical_output_mode(structured_mode), "region_count": int(region_count or 1),
-        "remove_bad": _coerce_bool(remove_bad, True), "remove_terms": remove_terms, "shuffle": _coerce_bool(shuffle),
-        "spaces": _coerce_bool(spaces), "max_tags": int(max_tags or 0),
-        "save_score": float(save_score or 0), "cache_result": _coerce_bool(cache_result, True),
-        "batch_skip_existing": _coerce_bool(batch_skip_existing), "batch_skip_failed": _coerce_bool(batch_skip_failed),
-        "wd_endpoint": wd_endpoint, "wd_model": wd_model,
-        "wd_threshold": float(wd_threshold or 0), "wildcard_path": wildcard_path,
-    })
-
-
-def _workflow_component_values(values: dict[str, Any]) -> list[Any]:
-    return [values[key] for key in [
-        "preset", "system_override", "base_model", "safety", "nsfw_injection", "user_instruction",
-        "structured_mode", "region_count", "remove_bad", "remove_terms", "shuffle", "spaces", "max_tags",
-        "save_score", "cache_result",
-        "batch_skip_existing", "batch_skip_failed",
-        "wd_endpoint", "wd_model", "wd_threshold", "wildcard_path",
-    ]]
-
-
-def _reset_workflow_settings():
-    DB.delete_setting("workflow_settings_v1")
-    return (*_workflow_component_values(WORKFLOW_DEFAULTS), "已恢复并保存默认参数。")
-
-
 def _connection_store() -> dict[str, Any]:
     stored = DB.get_setting("llm_connections_v2", {}) or {}
-    if isinstance(stored, dict) and isinstance(stored.get("providers"), dict):
-        try:
-            stored_version = int(stored.get("version") or LLM_CONNECTION_SETTINGS_VERSION)
-        except (TypeError, ValueError):
-            stored_version = LLM_CONNECTION_SETTINGS_VERSION
-        providers = {
-            _canonical_provider(provider): values
-            for provider, values in stored["providers"].items()
-            if _canonical_provider(provider) in PROVIDER_PROFILES and isinstance(values, dict)
-        }
-        active_provider = _canonical_provider(stored.get("active_provider"))
-        normalized = {
-            "version": stored_version,
-            "active_provider": active_provider if active_provider in PROVIDER_PROFILES else "",
-            "providers": providers,
-        }
-        if normalized != stored:
-            DB.set_setting("llm_connections_v2", normalized)
-        DB.delete_setting("llm_connection")
-        return normalized
-    legacy = DB.get_setting("llm_connection", {}) or {}
-    if isinstance(legacy, dict) and legacy:
-        provider = _canonical_provider(legacy.get("provider"))
-        if provider not in PROVIDER_PROFILES:
-            provider = ""
-        migrated = {
-            key: legacy[key]
-            for key in (
-                "endpoint", "model", "temperature", "timeout", "max_tokens", "send_temperature", "retry_count", "thinking_enabled", "thinking_budget", "reasoning_effort",
-                "fallback_provider", "fallback_endpoint", "fallback_model", "weights_path", "model_version",
-            )
-            if key in legacy
-        }
-        stored = {
-            "version": LLM_CONNECTION_SETTINGS_VERSION,
-            "active_provider": provider,
-            "providers": {provider: migrated},
-        }
-        DB.set_setting("llm_connections_v2", stored)
-        DB.delete_setting("llm_connection")
-        return stored
-    provider = ""
-    return {"version": 2, "active_provider": provider, "providers": {}}
+    if not isinstance(stored, dict) or not isinstance(stored.get("providers"), dict):
+        return {"version": LLM_CONNECTION_SETTINGS_VERSION, "active_provider": "", "providers": {}}
+    providers = {
+        _canonical_provider(provider): values
+        for provider, values in stored["providers"].items()
+        if _canonical_provider(provider) in PROVIDER_PROFILES and isinstance(values, dict)
+    }
+    active_provider = _canonical_provider(stored.get("active_provider"))
+    normalized = {
+        "version": stored.get("version") or LLM_CONNECTION_SETTINGS_VERSION,
+        "active_provider": active_provider if active_provider in PROVIDER_PROFILES else "",
+        "providers": providers,
+    }
+    if normalized != stored:
+        DB.set_setting("llm_connections_v2", normalized)
+    return normalized
 
 
 def _connection_settings(provider: str | None = None) -> dict[str, Any]:
@@ -1915,10 +1812,6 @@ def _connection_settings(provider: str | None = None) -> dict[str, Any]:
     if not isinstance(saved, dict):
         saved = {}
     try:
-        stored_version = int(store.get("version") or 0)
-    except (TypeError, ValueError):
-        stored_version = 0
-    try:
         temperature = max(0.0, min(float(saved.get("temperature", DEFAULT_LLM_SETTINGS["temperature"])), 2.0))
     except (TypeError, ValueError):
         temperature = DEFAULT_LLM_SETTINGS["temperature"]
@@ -1926,14 +1819,8 @@ def _connection_settings(provider: str | None = None) -> dict[str, Any]:
         timeout = max(5, min(int(saved.get("timeout", DEFAULT_LLM_SETTINGS["timeout"])), 600))
     except (TypeError, ValueError):
         timeout = DEFAULT_LLM_SETTINGS["timeout"]
-    migrated_max_tokens = False
     try:
-        saved_max_tokens = saved.get("max_tokens", DEFAULT_LLM_SETTINGS["max_tokens"])
-        # Older releases used 1024 or 4096 as the implicit default; migrate those values only.
-        if stored_version < LLM_CONNECTION_SETTINGS_VERSION and int(saved_max_tokens) in {1024, 4096}:
-            saved_max_tokens = DEFAULT_LLM_SETTINGS["max_tokens"]
-            migrated_max_tokens = True
-        max_tokens = max(0, min(int(saved_max_tokens), 262144))
+        max_tokens = max(0, min(int(saved.get("max_tokens", DEFAULT_LLM_SETTINGS["max_tokens"])), 262144))
     except (TypeError, ValueError):
         max_tokens = DEFAULT_LLM_SETTINGS["max_tokens"]
     try:
@@ -1957,15 +1844,6 @@ def _connection_settings(provider: str | None = None) -> dict[str, Any]:
             or (saved.get("endpoint") if fallback_provider == provider else get_provider_profile(fallback_provider)["default_endpoint"])
             or ""
         ).strip()
-    if migrated_max_tokens:
-        providers = dict(store.get("providers", {}))
-        migrated = dict(saved)
-        migrated["max_tokens"] = max_tokens
-        providers[provider] = migrated
-        DB.set_setting(
-            "llm_connections_v2",
-            {"version": LLM_CONNECTION_SETTINGS_VERSION, "active_provider": provider, "providers": providers},
-        )
     return {
         "provider": provider,
         "endpoint": str(saved.get("endpoint") or (profile.get("default_endpoint", "") if provider else "")),
@@ -1988,20 +1866,14 @@ def _connection_settings(provider: str | None = None) -> dict[str, Any]:
     }
 
 
-def _processed_cache_inference_settings() -> dict[str, Any]:
-    """Compatibility alias for the isolated transform/expand/polish profile."""
-    return _transform_llm_settings()
-
-
 def _transform_llm_settings() -> dict[str, Any]:
     """Return the complete connection used by every prompt transformation path.
 
-    The first read snapshots the old main connection so existing installations
-    keep working. Once saved, this profile is independent from generation.
+    The first read uses the generation connection with processing defaults.
+    Subsequent reads use the independently saved processing profile.
     """
     base = _connection_settings()
     saved = DB.get_setting(TRANSFORM_LLM_SETTINGS_KEY, {}) or {}
-    legacy = DB.get_setting("processed_cache_inference_v1", {}) or {}
     if not isinstance(saved, dict):
         saved = {}
     if not saved:
@@ -2013,13 +1885,6 @@ def _transform_llm_settings() -> dict[str, Any]:
             "retry_count": 2, "thinking_enabled": False, "thinking_budget": 0,
             "reasoning_effort": "",
         }
-        if isinstance(legacy, dict) and legacy:
-            for key in (
-                "temperature", "top_p", "top_k", "timeout", "max_tokens", "send_temperature",
-                "retry_count", "thinking_enabled", "thinking_budget", "reasoning_effort",
-            ):
-                if key in legacy:
-                    saved[key] = legacy[key]
         DB.set_setting(TRANSFORM_LLM_SETTINGS_KEY, saved)
 
     provider = _canonical_provider(saved.get("provider") or base["provider"])
@@ -2291,13 +2156,6 @@ def _selected_values(selected_ids) -> list[str]:
     return [str(value).strip() for value in values if str(value).strip()]
 
 
-def _select_cache_row(rows, evt: gr.SelectData):
-    index = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
-    record_id = _table_row_id(rows, int(index))
-    loaded = _load_record(record_id)
-    return gr.update(value=[record_id] if record_id else []), *loaded
-
-
 def _select_cache_row_from_view(page, query, min_score, output_mode, base_model, evt: gr.SelectData):
     """Resolve a cache-row click without sending Dataframe state through Gradio."""
     try:
@@ -2386,20 +2244,6 @@ def _delete_previewed_records(ids, previewed_ids, query="", min_score=0, output_
     return _delete_records(selected, query, min_score, output_mode, base_model)
 
 
-def _export_selected(ids, file_format):
-    values = [int(value) for value in _selected_values(ids) if value.isdigit()]
-    existing = [value for value in values if DB.get_prompt(value)]
-    if not existing:
-        return "请先选择要导出的缓存记录", None
-    try:
-        path = DB.export_records(str(file_format or "JSON").lower(), ids=existing)
-        missing = len(values) - len(existing)
-        suffix = f"；忽略已不存在的 {missing} 条选择" if missing else ""
-        return f"已导出选中的 {len(existing)} 条记录{suffix}：{path}", path
-    except Exception as error:
-        return f"导出失败：{_safe_error(error)}", None
-
-
 def _delete_positions(position_spec, query="", min_score=0, output_mode="全部", base_model="全部"):
     try:
         count = DB.delete_by_positions(position_spec)
@@ -2427,21 +2271,6 @@ def _export_cache(file_format):
         return f"导出失败：{_safe_error(error)}", None
 
 
-def _import_cache(file_value, dedupe, query="", min_score=0, output_mode="全部", base_model="全部"):
-    path = getattr(file_value, "name", file_value)
-    if not path:
-        return "请选择 JSON 或 CSV 文件", gr.update(), gr.update()
-    try:
-        stats = DB.import_records(path, bool(dedupe))
-        table, choices = _filtered_cache_updates(query, min_score, output_mode, base_model)
-        return (
-            f"导入完成：新增 {stats['inserted']} 条，跳过重复 {stats['duplicates']} 条",
-            table, choices,
-        )
-    except Exception as error:
-        return f"导入失败：{_safe_error(error)}", gr.update(), gr.update()
-
-
 def _ranbooru_load(
     database_path, content_mode, rating_filter, min_source_score, source_limit,
     tag_output_mode, tag_base_model, natural_output_mode, natural_base_model,
@@ -2450,44 +2279,6 @@ def _ranbooru_load(
         database_path, content_mode, rating_filter, int(min_source_score or 0), int(source_limit or 0),
         tag_output_mode, tag_base_model, natural_output_mode, natural_base_model,
     )
-
-
-def _preview_ranbooru_link(
-    database_path, content_mode, rating_filter, min_source_score, source_limit,
-    tag_output_mode, tag_base_model, natural_output_mode, natural_base_model,
-):
-    try:
-        _save_ranbooru_link_settings(
-            database_path, content_mode, rating_filter, min_source_score, source_limit,
-            tag_output_mode, tag_base_model, natural_output_mode, natural_base_model,
-        )
-        result = _ranbooru_load(
-            database_path, content_mode, rating_filter, min_source_score, source_limit,
-            tag_output_mode, tag_base_model, natural_output_mode, natural_base_model,
-        )
-        rows = [[
-            index,
-            record.get("_ranbooru_id", ""),
-            "Tag" if record.get("_ranbooru_variant") == "tags" else "自然语言",
-            record.get("_ranbooru_score", 0),
-            record.get("_ranbooru_rating", ""),
-            record["output_mode"],
-            record["base_model"],
-            record["prompt"],
-        ] for index, record in enumerate(result["records"][:200], start=1)]
-        message = (
-            f"已读取 {result['loaded_sources']}/{result['total_sources']} 条源记录 · "
-            f"可导入 Prompt {result['mapped_records']} 条 · 有效自然语言 {result['natural_available']} 条。"
-        )
-        if result["stale_natural"]:
-            message += f" 已跳过 {result['stale_natural']} 条源标签变更的自然语言缓存。"
-        if result["truncated"]:
-            message += " 已达读取上限，仅预览和导入已读取记录。"
-        if len(result["records"]) > 200:
-            message += " 表格仅显示前 200 条。"
-        return gr.update(value=rows), message
-    except Exception as error:
-        return gr.update(value=[]), f"Ranbooru 缓存预览失败：{_safe_error(error)}"
 
 
 def _sync_ranbooru_link(
@@ -2686,15 +2477,6 @@ def _batch_issue_views(issues, selected=None):
     return gr.update(value=rows), gr.update(choices=choices, value=retained), records
 
 
-def _select_all_batch_issues(issues):
-    values = [_batch_issue_key(item) for item in (issues or []) if isinstance(item, dict) and item.get("source")]
-    return gr.update(value=values)
-
-
-def _clear_batch_issue_selection():
-    return gr.update(value=[])
-
-
 def _batch_output(status, table, cache_choices, issues, selected=None, result_rows=None):
     issue_table, issue_choices, issue_state = _batch_issue_views(issues, selected)
     return status, table, cache_choices, issue_table, issue_choices, issue_state, gr.update(value=result_rows) if result_rows is not None else gr.update()
@@ -2878,10 +2660,11 @@ def _batch_generate(
                 )
                 generated_delta = generated
                 if generated and fixed_prompt:
+                    generated_delta = remove_prompt_overlap(fixed_prompt, generated)
                     separator = ", " if preset in {
                         "Danbooru Tags", "Pony / Illustrious Tags", "NoobAI Tags", "Anima Tags", "Danbooru + Natural",
                     } else "\n"
-                    generated = fixed_prompt + separator + generated
+                    generated = fixed_prompt + (separator + generated_delta if generated_delta else "")
                     if structured_mode not in {"Plain Prompt", "普通提示词"}:
                         generated = regional_format(generated, structured_mode, int(region_count or 1))
             except Exception as error:
@@ -3079,6 +2862,8 @@ def _studio_generate(
         raise ValueError("请选择原始缓存、处理结果库或生图队列")
     request = _request_with_template(request, template_name, template_enabled) if str(request or "").strip() else ""
     template_instruction = _template_request(template_name) if _coerce_bool(template_enabled) else ""
+    if template_instruction and "Preserve the fixed Prompt verbatim." not in template_instruction:
+        lock_known = False
     yield from _studio_run(
         _batch_generate(
             source_text, skip_existing, skip_failed,
@@ -3090,10 +2875,6 @@ def _studio_generate(
             destination=destination, template_instruction=template_instruction,
         ), destination, generation_settings, task_id, continuous=_normalize_generation_count(generation_count) == 0,
     )
-
-
-def _studio_retry(destination, generation_settings, task_id, *retry_args):
-    yield from _studio_run(_retry_batch_issues(*retry_args), destination, generation_settings, task_id)
 
 
 def _stop_studio_generation(task_id, batch_id):
@@ -3332,45 +3113,6 @@ def _autosave_discovered_transform_models(status, *args):
     return f"{status} {_save_transform_llm_settings(*args)}"
 
 
-def _load_model_file(file_path):
-    """Load a JSON model profile or register a local weight file path."""
-    path_text = str(file_path or "").strip()
-    if not path_text:
-        return gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), "未选择模型配置或权重文件。"
-    path = Path(path_text)
-    if not path.is_file():
-        return gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), f"加载失败：文件不存在：{path}"
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return gr.update(value=str(path)), gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), (
-            f"已登记权重文件路径：{path}。该文件不是 Prompt Studio 配置 JSON，实际加载请由 Ollama、LM Studio 或其他本地服务完成。"
-        )
-    if not isinstance(payload, dict):
-        return gr.update(value=str(path)), gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), "加载失败：模型配置 JSON 必须是对象。"
-    model_payload = payload.get("model") if isinstance(payload.get("model"), dict) else payload
-    provider = _canonical_provider(model_payload.get("provider") or "")
-    endpoint = str(model_payload.get("endpoint") or model_payload.get("base_url") or "").strip()
-    model = str(model_payload.get("model_id") or model_payload.get("model_name") or (model_payload.get("model") if isinstance(model_payload.get("model"), str) else "") or "").strip()
-    fallback = str(model_payload.get("fallback_model") or model_payload.get("fallback") or "").strip()
-    weights = str(model_payload.get("weights_path") or model_payload.get("weight_path") or "").strip()
-    version = str(model_payload.get("model_version") or model_payload.get("version") or "").strip()
-    if provider not in PROVIDER_PROFILES:
-        provider = ""
-    if endpoint:
-        try:
-            endpoint = validate_endpoint(endpoint)
-        except ValueError as error:
-            return gr.update(value=weights), gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), f"加载失败：{_safe_error(error)}"
-    choices = [model] if model else []
-    status = f"已加载模型配置：{path.name}。请检查字段后点击‘保存并应用’。"
-    return (
-        gr.update(value=weights), gr.update(value=provider) if provider else gr.update(), gr.update(value=endpoint),
-        gr.update(choices=choices, value=model) if model else gr.update(), gr.update(value=fallback),
-        gr.update(value=version), status,
-    )
-
-
 def _discover_models(provider, endpoint, api_key, timeout):
     try:
         settings = _connection_settings(provider)
@@ -3462,7 +3204,7 @@ def _finalize_generated_prompt(
     preset = _canonical_preset(preset)
     structured_mode = _canonical_output_mode(structured_mode)
     result = str(result or "").strip()
-    from prompt_studio_core import extract_loader_tokens
+    from prompt_studio_core import extract_loader_tokens, split_prompt_tags
 
     original_loaders = extract_loader_tokens(result)
     lowered = result.casefold()
@@ -3482,13 +3224,13 @@ def _finalize_generated_prompt(
         tag_error = None
         if result.endswith(",") or ";" in result:
             tag_error = "纯标签输出包含尾随逗号或分号。"
-        for raw_tag in (item.strip() for item in result.split(",") if item.strip()):
+        for raw_tag in split_prompt_tags(result):
             if raw_tag.count("(") != raw_tag.count(")") or raw_tag.count("[") != raw_tag.count("]"):
                 tag_error = "纯标签输出包含未闭合的权重或强调括号。"
                 break
             if ":" in raw_tag and not raw_tag.lower().startswith(("<lora:", "<lyco:", "<hypernet:")):
                 weighted = re.fullmatch(
-                    r"\(\s*[^(),:]+?\s*:\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*\)",
+                    r"\(\s*[^():]+?\s*:\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*\)",
                     raw_tag,
                     re.IGNORECASE,
                 )
@@ -3696,7 +3438,7 @@ def _run_llm_generation(
     finalize_result, runtime_connection, request_temperature, timeout, max_tokens,
     send_temperature, cancel_event=None, preserve_inference_settings=False,
     gate_context=None, retry_limit=0, similarity_limit=_MAX_CONTENT_SIMILARITY,
-    retry_empty_result=False, candidate_quality=None, user_requirements="",
+    retry_empty_result=False, candidate_quality=None, user_requirements="", protected_tokens=None,
 ):
     """Compatibility wrapper around the standalone generation kernel."""
     from prompt_studio_core import extract_technical_tokens
@@ -3713,12 +3455,15 @@ def _run_llm_generation(
         send_temperature, cancel_event, preserve_inference_settings, gate_context,
         retry_limit, similarity_limit, retry_empty_result,
         credentials=CREDENTIALS, call_llm=call_llm,
-        build_user_message=lambda request: build_user_message(request, user_requirements),
+        build_user_message=lambda request: build_user_message(request, user_requirements, protected_tokens),
         coerce_bool=_coerce_bool, fallback_request_kwargs=_fallback_request_kwargs,
         worst_content_similarity=_worst_content_similarity,
         max_response_retries=_MAX_RESPONSE_RETRIES,
         candidate_quality=candidate_quality,
-        protected_tokens=extract_technical_tokens(source + "\n\n" + str(user_requirements or "")),
+        protected_tokens=list(dict.fromkeys([
+            *extract_technical_tokens(source + "\n\n" + str(user_requirements or "")),
+            *(str(token) for token in (protected_tokens or [])),
+        ])),
     )
 
 
@@ -3783,7 +3528,7 @@ def _prompt_quality_score(
         if any(item.count("(") != item.count(")") or item.count("[") != item.count("]") for item in parts):
             return float("-inf")
         weighted_tag_re = re.compile(
-            r"^\(\s*([^(),:]+?)\s*:\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*\)$",
+            r"^\(\s*([^():]+?)\s*:\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*\)$",
             re.IGNORECASE,
         )
         quality_keys = []
@@ -3817,6 +3562,21 @@ def _prompt_quality_score(
         str(source or ""),
         re.IGNORECASE | re.DOTALL,
     )
+    if fixed_match and output_contract == "delta":
+        fixed_text = fixed_match.group(1).strip()
+        combined = f"{fixed_text}, {text}" if fixed_text and text else fixed_text or text
+        if callable(constraint_conflict_checker):
+            try:
+                if constraint_conflict_checker(combined):
+                    return float("-inf")
+            except Exception:
+                LOGGER.exception("Combined fixed prompt conflict check failed")
+        if callable(constraint_violation_checker) and fixed_text:
+            try:
+                if constraint_violation_checker(fixed_text, combined):
+                    return float("-inf")
+            except Exception:
+                LOGGER.exception("Combined fixed prompt constraint check failed")
     # Inline candidates contain only the delta; the browser validates fixed
     # tokens after composing that delta with the untouched source prompt.
     if fixed_match and output_contract != "delta":
@@ -3847,6 +3607,13 @@ def _generate(
             source = source_tags_text or request_text
     if not source:
         return "", "", "请输入创作要求或源 Danbooru 标签。"
+    fixed_prompt_match = re.search(
+        r"FIXED PROMPT \(IMMUTABLE\):\n(.*?)(?:\n\nINLINE VARIATION REQUEST:|\n\nTECHNICAL TOKENS|$)",
+        source, re.IGNORECASE | re.DOTALL,
+    ) if inline_delta else None
+    fixed_prompt_text = fixed_prompt_match.group(1).strip() if fixed_prompt_match else ""
+    from prompt_studio_core import extract_technical_tokens
+    fixed_prompt_tokens = extract_technical_tokens(fixed_prompt_text)
     examples = []
     if batch_history is None:
         batch_history = list(getattr(_BATCH_CONTEXT, "history", None) or [])
@@ -3883,6 +3650,7 @@ def _generate(
     gate_context = list(context_outputs) if effective_batch_directive else []
     retry_limit = int(diversity["retry_limit"]) if gate_context else 0
     similarity_limit = float(diversity["similarity_threshold"])
+    quality_failure_reasons = []
     try:
         request_temperature = float(1.0 if temperature is None else temperature)
         if effective_batch_directive and not inline_delta and diversity["batch_temperature_floor"]:
@@ -3895,6 +3663,8 @@ def _generate(
             else:
                 retry_key = "retry.generate.response"
             retry_directive = prompt_rule(retry_key, _RUNTIME_PROMPTS[retry_key], attempt=attempt)
+            if reason == "quality" and quality_failure_reasons:
+                retry_directive += " Detected constraint issues: " + "; ".join(quality_failure_reasons[:6])
             return build_system_prompt(
                 preset, base_model, safety, nsfw_injection, user_instruction, examples,
                 static_tags, system_override, effective_batch_directive, operation_instruction,
@@ -3902,12 +3672,22 @@ def _generate(
             )
 
         quality_checker = globals().get("_prompt_quality_score")
-        candidate_quality = (
-            (lambda original, candidate: quality_checker(
-                original, candidate, preset, base_model,
-                output_contract="delta" if inline_delta else "complete"))
-            if callable(quality_checker) else None
-        )
+        candidate_quality = None
+        if callable(quality_checker):
+            def candidate_quality(original, candidate):
+                score = quality_checker(
+                    original, candidate, preset, base_model,
+                    output_contract="delta" if inline_delta else "complete",
+                )
+                if float(score) == float("-inf"):
+                    if inline_delta:
+                        quality_failure_reasons[:] = ["追加内容与固定 Prompt 中的明确约束冲突"]
+                    else:
+                        checker = globals().get("prompt_constraint_violations")
+                        quality_failure_reasons[:] = checker(original, candidate) if callable(checker) else []
+                else:
+                    quality_failure_reasons.clear()
+                return score
         result, system, diversity_retries_used = _run_llm_generation(
             source, provider, endpoint, model, api_key, system, build_retry_system,
             lambda raw: _finalize_generated_prompt(
@@ -3917,6 +3697,7 @@ def _generate(
             send_temperature, cancel_event, preserve_inference_settings,
             gate_context, retry_limit, similarity_limit,
             candidate_quality=candidate_quality, user_requirements=user_instruction,
+            protected_tokens=fixed_prompt_tokens,
         )
     except LLMRequestError as error:
         if str(error) == "LLM request cancelled":
@@ -3994,7 +3775,7 @@ def _expand_or_polish(
     structured_mode="Plain Prompt", region_count=1,
     cancel_event=None,
     batch_directive="", previous_outputs=None,
-    connection_settings=None, preserve_inference_settings=False,
+    connection_settings=None, preserve_inference_settings=False, protected_tokens=None,
 ):
     action_name = _canonical_action(action)
     chained_actions = {
@@ -4012,19 +3793,12 @@ def _expand_or_polish(
         )
         if not converted:
             return "", f"格式转换失败：{convert_status}"
-        follow_up_source = converted
-        if protected_tokens:
-            follow_up_source = (
-                f"{converted}\n\nTrigger words: "
-                + ", ".join(protected_tokens)
-                + "\nKeep every listed loader or trigger token verbatim."
-            )
         result, follow_up_status = _expand_or_polish(
-            follow_up_source, second_action, preset, system_override, base_model, safety, nsfw_injection,
+            converted, second_action, preset, system_override, base_model, safety, nsfw_injection,
             user_instruction, provider, endpoint, model, api_key, temperature, timeout, max_tokens,
             send_temperature, remove_bad, remove_terms, shuffle, spaces, max_tags, structured_mode,
             region_count, cancel_event, batch_directive, previous_outputs, connection_settings,
-            preserve_inference_settings,
+            preserve_inference_settings, protected_tokens=protected_tokens,
         )
         if not result:
             return "", f"格式转换完成，但后续处理失败：{follow_up_status}"
@@ -4085,20 +3859,27 @@ def _expand_or_polish(
     similarity_limit = float(diversity_settings.get("similarity_threshold") or _MAX_CONTENT_SIMILARITY)
     gate_context = list(previous) if directive and previous else []
     runtime_connection = dict(connection_settings or _connection_settings(provider))
+    quality_failure_reasons = []
     try:
         def build_retry_system(reason, attempt):
             retry_reason = reason if reason in {"diversity", "quality"} else "response"
             retry_key = f"retry.process.{retry_reason}"
             retry_directive = prompt_rule(retry_key, _RUNTIME_PROMPTS[retry_key], attempt=attempt)
+            if reason == "quality" and quality_failure_reasons:
+                retry_directive += " Detected constraint issues: " + "; ".join(quality_failure_reasons[:6])
             return build_transform_system(retry_directive)
 
         quality_checker = globals().get("_prompt_quality_score")
-        candidate_quality = (
-            (lambda original, candidate: quality_checker(
-                original, candidate, preset, base_model,
-                output_contract=output_contract))
-            if callable(quality_checker) else None
-        )
+        candidate_quality = None
+        if callable(quality_checker):
+            def candidate_quality(original, candidate):
+                score = quality_checker(original, candidate, preset, base_model, output_contract=output_contract)
+                if float(score) == float("-inf"):
+                    checker = globals().get("prompt_constraint_violations")
+                    quality_failure_reasons[:] = checker(original, candidate) if callable(checker) else []
+                else:
+                    quality_failure_reasons.clear()
+                return score
         result, _final_system, diversity_retries_used = _run_llm_generation(
             source, provider, endpoint, model, api_key, system, build_retry_system,
             lambda raw: _finalize_generated_prompt(
@@ -4107,7 +3888,9 @@ def _expand_or_polish(
             ), runtime_connection, request_temperature, timeout, max_tokens,
             send_temperature, cancel_event, preserve_inference_settings or faithful_edit,
             gate_context, retry_limit, similarity_limit, retry_empty_result=True,
-            candidate_quality=candidate_quality, user_requirements=user_instruction,
+            candidate_quality=candidate_quality,
+            user_requirements=user_instruction,
+            protected_tokens=protected_tokens,
         )
         if result and directive:
             try:
@@ -4285,10 +4068,6 @@ def _normalize_png_batch_payload(payload):
     return {"schema_version": PNG_BATCH_SCHEMA, "producer": {"name": producer_name}, "records": normalized}
 
 
-def _png_batch_export_payload(records, producer="LLM Prompt Studio"):
-    return _normalize_png_batch_payload({"schema_version": PNG_BATCH_SCHEMA, "producer": {"name": producer}, "records": records})
-
-
 def _import_plugin_prompts(payload, query="", min_score=0, output_mode="全部", base_model="全部"):
     try:
         data = _normalize_png_batch_payload(payload)
@@ -4307,42 +4086,6 @@ def _import_plugin_prompts(payload, query="", min_score=0, output_mode="全部",
         return message, table, choices
     except Exception as error:
         return f"导入失败：{html.escape(_safe_error(error))}", gr.update(), gr.update()
-
-
-def _png_batch_process_records(records, action, transform):
-    results = []
-    for record in records:
-        row = dict(record)
-        if str(row.get("prompt", {}).get("processed") or "").strip():
-            results.append(row)
-            continue
-        try:
-            source = row.get("prompt", {}).get("positive", "")
-            processed = str(transform(source, action) or "")
-            if not processed:
-                raise ValueError("empty LLM result")
-            row["prompt"] = {**row.get("prompt", {}), "processed": processed}
-            row["status"], row["error"] = "completed", ""
-        except Exception as error:
-            row["status"], row["error"] = "failed", str(error)
-        results.append(row)
-    return results
-
-
-def _png_batch_load(file_path):
-    try:
-        path = Path(file_path)
-        data = _normalize_png_batch_payload(path.read_text(encoding="utf-8"))
-        selected, current = _png_batch_current(data, 1)
-        choices, values = _png_batch_selection_choices(data)
-        return _png_batch_json(data), _png_batch_table(data), selected, current, f"已导入 {len(data['records'])} 条逐图 Prompt。", gr.update(choices=choices, value=values)
-    except Exception as error:
-        return gr.update(), [], 1, "", f"导入失败：{_safe_error(error)}", gr.update(choices=[], value=[])
-
-
-def _inline_png_batch_load(file_path):
-    """Drop the standalone panel's explicit record-selection update."""
-    return _png_batch_load(file_path)[:5]
 
 
 def _png_batch_table(payload):
@@ -4383,38 +4126,6 @@ def _png_batch_selection_choices(payload):
     return choices, selected
 
 
-def _png_batch_set_selection(payload, selected_ids):
-    try:
-        data = _normalize_png_batch_payload(payload or {})
-    except Exception as error:
-        return payload, [], 1, "", f"批次 JSON 无效：{_safe_error(error)}", gr.update(choices=[], value=[])
-    selected = {str(value) for value in (selected_ids or [])}
-    for record in data["records"]:
-        record["selected"] = str(record.get("record_id") or "") in selected
-    choices, values = _png_batch_selection_choices(data)
-    current_index, current = _png_batch_current(data, 1)
-    return _png_batch_json(data), _png_batch_table(data), current_index, current, f"已选择 {len(values)} 条结果。", gr.update(choices=choices, value=values)
-
-
-def _png_batch_mark_selected_appended(payload, selected_ids, succeeded):
-    if not succeeded:
-        data = _normalize_png_batch_payload(payload or {})
-        choices, values = _png_batch_selection_choices(data)
-        current_index, current = _png_batch_current(data, 1)
-        return _png_batch_json(data), _png_batch_table(data), current_index, current, "所选结果未写入。", gr.update(choices=choices, value=values)
-    data = _normalize_png_batch_payload(payload or {})
-    selected = {str(value) for value in (selected_ids or [])}
-    marked = 0
-    for record in data["records"]:
-        if str(record.get("record_id") or "") in selected:
-            record["appended"] = True
-            record["selected"] = False
-            marked += 1
-    choices, values = _png_batch_selection_choices(data)
-    current_index, current = _png_batch_current(data, 1)
-    return _png_batch_json(data), _png_batch_table(data), current_index, current, f"已写入 {marked} 条到 txt2img 正面 Prompt。", gr.update(choices=choices, value=values)
-
-
 def _png_batch_current(payload, selection):
     try:
         data = _normalize_png_batch_payload(payload or {})
@@ -4428,27 +4139,6 @@ def _png_batch_current(payload, selection):
     selected = max(1, min(int(selection or 1), len(records)))
     prompt = records[selected - 1]["prompt"]
     return selected, prompt.get("processed", "")
-
-
-def _png_batch_refresh(payload, selection=1):
-    try:
-        data = _normalize_png_batch_payload(payload or {})
-    except Exception as error:
-        return [], 1, "", f"批次 JSON 无效：{_safe_error(error)}", gr.update(choices=[], value=[])
-    selected, current = _png_batch_current(data, selection)
-    table = _png_batch_table(data)
-    choices, values = _png_batch_selection_choices(data)
-    return table, selected, current, f"已载入 {len(table)} 条逐图 Prompt。", gr.update(choices=choices, value=values)
-
-
-def _inline_png_batch_refresh(payload, selection=1):
-    """Return exactly the four outputs rendered by the inline JSON panel."""
-    return _png_batch_refresh(payload, selection)[:4]
-
-
-def _png_batch_move(payload, selection, offset):
-    selected, current = _png_batch_current(payload, int(selection or 1) + int(offset))
-    return selected, current
 
 
 def _cancel_png_batch(cancel_id=""):
@@ -4479,11 +4169,6 @@ def _inline_json_batch_run(payload, action, preset, base_model, variation_mode="
     ):
         # The compact inline panel predates the optional selection control.
         yield tuple(update[:5])
-
-
-def _cancel_auto_loop_generation():
-    _AUTO_LOOP_CANCEL.set()
-    return "已取消当前 LLM 请求，结果跳过入队。"
 
 
 def _prune_inline_cancelled_requests(now: float) -> None:
@@ -4682,36 +4367,6 @@ def _png_batch_run(
                 _PNG_BATCH_CANCEL_EVENTS.pop(event_key, None)
 
 
-def _png_batch_advance_after_append(payload, selection, succeeded):
-    if not succeeded:
-        selected, current = _png_batch_current(payload, selection)
-        data = _normalize_png_batch_payload(payload or {})
-        choices, values = _png_batch_selection_choices(data)
-        return payload, selected, current, "当前结果未写入。", gr.update(choices=choices, value=values)
-    data = _normalize_png_batch_payload(payload or {})
-    selected = int(selection or 0)
-    if selected < 1 or selected > len(data["records"]):
-        choices, values = _png_batch_selection_choices(data)
-        return _png_batch_json(data), 0, "", "没有待追加的结果。", gr.update(choices=choices, value=values)
-    data["records"][selected - 1]["appended"] = True
-    data["records"][selected - 1]["selected"] = False
-    if selected == len(data["records"]):
-        choices, values = _png_batch_selection_choices(data)
-        return _png_batch_json(data), 0, "", "全部逐图结果已追加完成。", gr.update(choices=choices, value=values)
-    next_selection, current = _png_batch_current(data, selected + 1)
-    choices, values = _png_batch_selection_choices(data)
-    return _png_batch_json(data), next_selection, current, f"已写入第 {selected} 条，当前为第 {next_selection} 条。", gr.update(choices=choices, value=values)
-
-
-def _png_batch_mark_appended(payload, selection, selected_ids, scope, succeeded):
-    """Apply the single JSON write-back action to the chosen scope."""
-    if str(scope or "selected") == "current":
-        updated = _png_batch_advance_after_append(payload, selection, succeeded)
-        next_payload, next_selection, current, status, choices = updated
-        return next_payload, _png_batch_table(next_payload), next_selection, current, status, choices
-    return _png_batch_mark_selected_appended(payload, selected_ids, succeeded)
-
-
 BUILTIN_TEMPLATE_CHOICES = [
     ("通用创作", "general"),
     ("兽耳", "kemonimimi"),
@@ -4831,8 +4486,23 @@ def _request_with_template(request, template_name="", template_enabled=False):
         return request
     content = _template_request(template_name)
     if content and content not in request:
-        return f"{request}\n\n{content}".strip()
+        return (
+            f"{request}\n\n"
+            "OPTIONAL TEMPLATE DIRECTION (follow only when compatible with the user's request "
+            "and selected model preset):\n"
+            f"{content}"
+        ).strip()
     return request
+
+
+def _template_preserves_fixed_prompt(template_name="", template_enabled=False):
+    if not _coerce_bool(template_enabled, False):
+        return True
+    key = str(template_name or "").strip()
+    record = (_builtin_templates().get(key) if key in _builtin_templates()
+              else _custom_templates().get(key[7:], {}) if key.startswith("custom:")
+              else {})
+    return _coerce_bool(record.get("preserve_fixed_prompt", True), True)
 
 
 def _native_cache_database(source: str) -> StudioDB:
@@ -5084,6 +4754,12 @@ def apply_native_cache_context(processing) -> str | None:
         processing._llm_prompt_studio_krea_prompts = converted_prompts
     if shared is not None and getattr(processing, "styles", []):
         prompts = [shared.prompt_styles.apply_styles_to_prompt(prompt, processing.styles) for prompt in prompts]
+    from prompt_studio_core import extract_loader_tokens
+
+    effective_prompts = getattr(processing, "_llm_prompt_studio_krea_prompts", prompts)
+    loader_profiles = {tuple(extract_loader_tokens(prompt)) for prompt in effective_prompts}
+    if len(loader_profiles) > 1:
+        raise ValueError("同一 Forge 批次的缓存 Prompt 含有不同 LoRA / LyCORIS / Hypernetwork。请将 batch size 设为 1 后逐条生成")
     raw_prompts = None
     if shared is not None and getattr(getattr(shared, "opts", None), "enable_prompt_comments", False):
         from modules.processing_scripts.comments import strip_comments
@@ -5235,7 +4911,7 @@ def _create_template_editor(prefix, choice):
     with gr.Accordion("编辑模板", open=False, elem_classes=["lps-template-editor"]):
         name = gr.Textbox(label="名称", value=initial[0], max_lines=1, placeholder="自定义模板名称，内置名称固定", elem_id=f"{prefix}_template_name")
         content = gr.Textbox(label="模板内容", value=initial[1], lines=3, max_lines=12, elem_id=f"{prefix}_template_content")
-        preserve = gr.Checkbox(label="保留固定 Prompt", value=initial[2])
+        preserve = gr.Checkbox(label="锁定主体与固定参数", value=initial[2])
         dimensions = gr.Textbox(label="变化维度（逗号分隔）", value=initial[3], lines=2, elem_id=f"{prefix}_template_variation_dimensions")
         style = gr.Textbox(label="风格规则", value=initial[4], lines=2)
         forbidden = gr.Textbox(label="禁止内容", value=initial[5], lines=2)
@@ -5290,16 +4966,6 @@ def _bind_template_editors(editors, interface=None):
         interface.load(lambda: select(_default_template_choice()), outputs=outputs, queue=False)
 
 
-def _png_batch_export_file(payload):
-    data = _normalize_png_batch_payload(payload or {})
-    export_dir = Path(__file__).resolve().parents[1] / "user" / "exports"
-    export_dir.mkdir(parents=True, exist_ok=True)
-    path = export_dir / f"prompt_batch_{uuid.uuid4().hex}.json"
-    content = _png_batch_json(data)
-    path.write_text(content, encoding="utf-8")
-    return str(path)
-
-
 def _test_connection(provider, endpoint, model, api_key, fallback_model, temperature, timeout, max_tokens, send_temperature, retry_count, thinking_enabled=False, thinking_budget=0, reasoning_effort="", top_p=None, top_k=None, fallback_provider="", fallback_endpoint="", fallback_api_key=""):
     try:
         provider = _canonical_provider(provider)
@@ -5338,7 +5004,7 @@ def _test_fallback_connection(provider, endpoint, model, api_key, temperature, t
 def _inline_generate(
     request, source_tags, preset, system_override, base_model, safety, nsfw_injection, user_instruction,
     remove_bad, remove_terms, shuffle, spaces, max_tags,
-    structured_mode, region_count, save_score, cache_result,
+    structured_mode, region_count, save_score, cache_result, preserve_fixed_prompt=True,
     cancel_event=None,
 ):
     preset_key = _canonical_preset(preset)
@@ -5356,21 +5022,31 @@ def _inline_generate(
             "Create one original, directly usable English image-generation prompt for a single coherent scene. "
             "Choose a clear subject, action, setting, camera, lighting, and atmosphere; output only the prompt text."
         )
+    lock_source = bool(current_prompt and preserve_fixed_prompt)
     inline_source = current_prompt
-    if variation_request:
+    if variation_request and lock_source:
         inline_source = (
             f"FIXED PROMPT (IMMUTABLE):\n{current_prompt}\n\nINLINE VARIATION REQUEST:\n{variation_request}"
-            if current_prompt else variation_request
         )
-    elif current_prompt:
+    elif variation_request:
+        inline_source = f"{current_prompt}\n\nUSER REQUEST:\n{variation_request}" if current_prompt else variation_request
+    elif current_prompt and lock_source:
         inline_source = f"FIXED PROMPT (IMMUTABLE):\n{current_prompt}"
-    if current_prompt:
+    if current_prompt and lock_source:
         technical_tokens = _immutable_technical_tokens(current_prompt)
         inline_source += (
             "\n\nTECHNICAL TOKENS (verbatim, excluded from semantic expansion): "
             + ", ".join(technical_tokens)
             + ". These tokens stay in the fixed prefix; do not repeat or replace them in the expansion."
         )
+    elif current_prompt:
+        technical_tokens = _immutable_technical_tokens(current_prompt)
+        if technical_tokens:
+            inline_source += (
+                "\n\nPreserve these technical tokens verbatim in the result: "
+                + ", ".join(technical_tokens)
+                + "."
+            )
     else:
         inline_source = f"USER REQUEST (FOLLOW STRICTLY):\n{inline_source}" if inline_source else ""
     generated, system, status = _generate(
@@ -5379,8 +5055,9 @@ def _inline_generate(
         connection["temperature"], connection["timeout"], connection["max_tokens"], connection["send_temperature"],
         remove_bad, remove_terms, shuffle, spaces, max_tags,
         structured_mode, region_count, save_score, cache_result, "", "", False, cancel_event,
-        prompt_rule("inline", INLINE_DELTA_DIRECTIVE) + "\n\n" + _independent_creative_directive(recipe=_lexicon_recipe(source=inline_source)),
-        connection_settings=connection, preserve_inference_settings=True, inline_delta=True,
+        (prompt_rule("inline", INLINE_DELTA_DIRECTIVE) + "\n\n" if lock_source else "")
+        + _independent_creative_directive(recipe=_lexicon_recipe(source=inline_source)),
+        connection_settings=connection, preserve_inference_settings=True, inline_delta=lock_source,
     )
     return generated, system, status
 
@@ -6014,10 +5691,19 @@ def _inline_cache_cancel_queues(batch_ids):
 def _inline_cache_save(stage, scope, selected_id, edited_result):
     if not stage or not stage.get("complete"):
         return stage or {}, "本次处理未完成，请重新处理后保存。"
-    items = stage["items"]
+    items = list(stage["items"])
+    selected = next((item for item in items
+                     if str(item["record"]["id"]) == str(selected_id)), None)
     if scope == "当前结果":
-        items = [item for item in items if str(item["record"]["id"]) == str(selected_id)]
-        items = [{**item, "result": str(edited_result or "").strip()} for item in items]
+        items = [selected] if selected else []
+    if selected and scope != "当前结果":
+        items = [
+            {**item, "result": str(edited_result or "").strip()}
+            if item is selected else item
+            for item in items
+        ]
+    elif scope == "当前结果" and selected:
+        items = [{**selected, "result": str(edited_result or "").strip()}]
     if not items or any(not item["result"].strip() for item in items):
         return stage, "请选择结果并填写 Prompt。"
     try:
@@ -6034,10 +5720,17 @@ def _inline_cache_save(stage, scope, selected_id, edited_result):
                 conn.execute("UPDATE prompts SET prompt=?, output_mode=?, base_model=?, content_hash=?, updated_at=? WHERE id=?",
                              (updated["prompt"], updated["output_mode"], updated["base_model"],
                               DB._record_hash(updated), int(time.time()), before["id"]))
-        # Remove saved results so each remaining result can be saved independently.
-        saved_ids = {item["record"]["id"] for item in items}
-        remaining = [item for item in stage["items"] if item["record"]["id"] not in saved_ids]
-        return ({**stage, "items": remaining} if remaining else {}), f"已保存 {len(items)} 条缓存记录。"
+        # Remove each saved record from all stage tracking so resume cannot retry it.
+        saved_ids = {str(item["record"]["id"]) for item in items}
+        remaining = [item for item in stage["items"]
+                     if str(item["record"]["id"]) not in saved_ids]
+        remaining_tasks = [task for task in stage.get("tasks", [])
+                           if str(task["record"]["id"]) not in saved_ids]
+        remaining_errors = {ident: error for ident, error in stage.get("errors", {}).items()
+                            if str(ident) not in saved_ids}
+        updated_stage = {**stage, "tasks": remaining_tasks, "items": remaining,
+                         "errors": remaining_errors}
+        return (updated_stage if remaining or remaining_tasks else {}), f"已保存 {len(items)} 条缓存记录。"
     except Exception as error:
         return stage, f"未保存：{_safe_error(error)}"
 
@@ -6085,7 +5778,7 @@ def _create_inline_cache_panel(slot, prompt_target, queue_controls):
     """Select source records for processing; cache management stays in its tab."""
     prefix = f"llm_prompt_studio_{slot}_cache"
     workflow = _workflow_settings()
-    cache_inference = _processed_cache_inference_settings()
+    cache_inference = _transform_llm_settings()
     initial_picker, initial_message, _, _, _ = _cache_picker_view()
     with gr.Accordion("缓存处理", open=False, elem_id=prefix, elem_classes=["lps-inline-cache"]):
         with gr.Group(elem_classes=["lps-settings-section"]):
@@ -6801,7 +6494,11 @@ def _api_inline_generate(payload: dict[str, Any]):
                 workflow["user_instruction"], workflow["remove_bad"], workflow["remove_terms"],
                 workflow["shuffle"], workflow["spaces"], workflow["max_tags"],
                 workflow["structured_mode"], workflow["region_count"], workflow["save_score"],
-                payload.get("cache_result", workflow["cache_result"]), cancel_event,
+                payload.get("cache_result", workflow["cache_result"]),
+                preserve_fixed_prompt=_template_preserves_fixed_prompt(
+                    payload.get("template"), payload.get("template_enabled", False),
+                ),
+                cancel_event=cancel_event,
             )
         finally:
             _release_inline_request(slot, request_id, cancel_event)
@@ -7042,7 +6739,7 @@ def on_ui_tabs():
                             template_name = gr.Textbox(label="名称", value=template_initial[0], max_lines=1, placeholder="自定义模板名称，内置名称固定")
                             template_content = gr.Textbox(label="模板内容", value=template_initial[1], lines=2, max_lines=10)
                             with gr.Row():
-                                template_preserve_fixed = gr.Checkbox(label="保留固定 Prompt", value=template_initial[2])
+                                template_preserve_fixed = gr.Checkbox(label="锁定主体与固定参数", value=template_initial[2])
                                 template_variation_dimensions = gr.Textbox(label="变化维度（逗号分隔）", value=template_initial[3], lines=2)
                             template_style_rules = gr.Textbox(label="风格规则", value=template_initial[4], lines=2)
                             template_forbidden_content = gr.Textbox(label="禁止内容", value=template_initial[5], lines=2)
@@ -7252,7 +6949,7 @@ def on_ui_tabs():
                     headers=["序号", "ID", "格式", "模型", "正向提示词", "来源"],
                     datatype=["number", "number", "str", "str", "str", "str"],
                     column_widths=[80, 100, 150, 170, 540, 160],
-                    interactive=False, wrap=False, height=520, elem_id="llm_prompt_studio_cache_table", elem_classes=["lps-table", "lps-table-card"],
+                    interactive=False, wrap=False, height=360, elem_id="llm_prompt_studio_cache_table", elem_classes=["lps-table", "lps-table-card"],
                 )
                 with gr.Accordion("当前记录", open=True, elem_classes=["lps-editor-panel"]):
                     with gr.Row():
@@ -7303,7 +7000,7 @@ def on_ui_tabs():
                     value=_processed_result_rows(initial_processed_records),
                     headers=["序号", "结果 ID", "格式", "模型", "处理结果", "来源批次"],
                     datatype=["number", "number", "str", "str", "str", "str"],
-                    type="array", interactive=False, wrap=False, height=520,
+                    type="array", interactive=False, wrap=False, height=360,
                     column_widths=[80, 100, 150, 170, 540, 160],
                     elem_id="llm_prompt_studio_processed_result_table", elem_classes=["lps-table", "lps-table-card"],
                 )
@@ -7444,7 +7141,7 @@ def on_ui_tabs():
                     template_content = gr.Textbox(label="内容", value=template_initial[1], lines=8, max_lines=30,
                                                   placeholder="创作要求、风格和输出规则")
                     with gr.Row():
-                        template_preserve_fixed = gr.Checkbox(label="保留固定 Prompt", value=template_initial[2])
+                        template_preserve_fixed = gr.Checkbox(label="锁定主体与固定参数", value=template_initial[2])
                     template_variation_dimensions = gr.Textbox(label="变化维度（逗号分隔）", value=template_initial[3], lines=2)
                     template_style_rules = gr.Textbox(label="风格规则", value=template_initial[4], lines=2)
                     template_forbidden_content = gr.Textbox(label="禁止内容", value=template_initial[5], lines=2)

@@ -7,7 +7,7 @@ import unittest
 TEST_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(TEST_ROOT))
 sys.path.insert(0, str(TEST_ROOT.parent / "scripts"))
-from prompt_studio_core import canonicalize_booru_tags, is_sfw_output, process_tags, regional_format
+from prompt_studio_core import canonicalize_booru_tags, is_sfw_output, process_tags, regional_format, split_prompt_tags
 from test_queue_regressions import ui_functions
 
 
@@ -20,6 +20,7 @@ class PromptFinalizationTests(unittest.TestCase):
             _canonical_output_mode=lambda value: str(value or "").strip(),
             is_sfw_output=is_sfw_output,
             process_tags=process_tags,
+            split_prompt_tags=split_prompt_tags,
             canonicalize_booru_tags=lambda tags: canonicalize_booru_tags(
                 tags, vocabulary={"red_hair": "red_hair", "1girl": "1girl"}
             ),
@@ -100,6 +101,29 @@ class PromptFinalizationTests(unittest.TestCase):
                 "Here is the corrected prompt: 1girl, blue_eyes",
                 "Danbooru Tags",
                 "NSFW",
+            )
+
+    def test_weighted_tag_groups_survive_validation_and_tag_limit(self):
+        result = self.api._finalize_generated_prompt(
+            "(red hair, blue eyes:1.2), smiling",
+            "Danbooru Tags",
+            "SFW",
+            False,
+            "",
+            False,
+            False,
+            1,
+            "Plain Prompt",
+            1,
+        )
+        self.assertEqual(result, "(red hair, blue eyes:1.2)")
+
+    def test_unbalanced_weighted_tag_group_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "括号"):
+            self.api._finalize_generated_prompt(
+                "(red hair, blue eyes:1.2",
+                "Danbooru Tags",
+                "SFW",
             )
 
     def test_empty_result_after_cleanup_is_rejected(self):

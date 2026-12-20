@@ -203,7 +203,7 @@ class CacheInferenceTests(unittest.TestCase):
                          fallback_provider="Other", fallback_endpoint="http://localhost/other", fallback_model="other")
         self.llm = Mock(return_value="one cat")
         workflow = dict(system_override="", safety="SFW", nsfw_injection="", remove_bad=False, remove_terms="", shuffle=False, spaces=False, max_tags=0)
-        self.api = ui_functions("_coerce_bool", "_processed_cache_inference_settings", "_transform_llm_settings",
+        self.api = ui_functions("_coerce_bool", "_transform_llm_settings",
             "_save_transform_llm_settings", "_save_processed_cache_inference_settings",
             "_run_llm_generation", "_inline_cache_transform", "_expand_or_polish", DB=self.db, normalize_sampling=normalize_sampling,
             TRANSFORM_LLM_SETTINGS_VERSION=1, TRANSFORM_LLM_SETTINGS_KEY="transform_llm_settings_v1",
@@ -212,7 +212,7 @@ class CacheInferenceTests(unittest.TestCase):
             PROVIDER_PROFILES={self.base["provider"]: {"default_endpoint": self.base["endpoint"]}},
             get_provider_profile=lambda provider: {"default_endpoint": self.base["endpoint"]},
             validate_endpoint=lambda value: value,
-            PROCESSED_CACHE_INFERENCE_SETTINGS_VERSION=1, _connection_settings=lambda *args: self.base,
+            _connection_settings=lambda *args: self.base,
             _safe_error=str, _workflow_settings=lambda: workflow,
             _load_system_prompt_profile=lambda *args: ("", ""),
             _canonical_action=lambda x: x, _canonical_preset=lambda x: x, _canonical_base_model=lambda x: x,
@@ -230,7 +230,7 @@ class CacheInferenceTests(unittest.TestCase):
             _fallback_request_kwargs=lambda connection: {}, _finalize_generated_prompt=lambda r, *args, **kwargs: r)
 
     def test_defaults_use_processing_sampling_and_inherit_only_the_connection(self):
-        settings = self.api._processed_cache_inference_settings()
+        settings = self.api._transform_llm_settings()
         self.assertEqual(settings["temperature"], 1.0)
         self.assertEqual(settings["top_p"], 0.9)
         self.assertFalse(settings["thinking_enabled"])
@@ -240,13 +240,13 @@ class CacheInferenceTests(unittest.TestCase):
         self.assertEqual(settings["fallback_model"], "")
         self.assertEqual(self.base["temperature"], 1.7)
 
-    def test_legacy_cache_profile_is_migrated_once_into_transform_profile(self):
+    def test_obsolete_cache_profile_is_ignored(self):
         self.db.set_setting("processed_cache_inference_v1", {
             "temperature": 0.4, "top_p": 0.65, "top_k": 18,
             "timeout": 110, "max_tokens": 2200, "retry_count": 1,
         })
         settings = self.api._transform_llm_settings()
-        self.assertEqual((settings["temperature"], settings["top_p"], settings["top_k"]), (0.4, 0.65, 18))
+        self.assertEqual((settings["temperature"], settings["top_p"], settings["top_k"]), (1.0, 0.9, None))
         saved = self.db.get_setting("transform_llm_settings_v1")
         self.assertEqual(saved["provider"], self.base["provider"])
         self.assertEqual(saved["model"], self.base["model"])
@@ -255,7 +255,7 @@ class CacheInferenceTests(unittest.TestCase):
         self.db.set_setting("llm_connections_v2", {"sentinel": "untouched"})
         message = self.api._save_processed_cache_inference_settings(0.15, 120, 2000, 0, "false", 0, "low", "true", 0.8, 25)
         self.assertIn("已保存", message)
-        settings = self.api._processed_cache_inference_settings()
+        settings = self.api._transform_llm_settings()
         self.assertEqual((settings["temperature"], settings["top_p"], settings["top_k"]), (0.15, 0.8, 25))
         self.assertFalse(settings["thinking_enabled"])
         self.assertEqual(settings["retry_count"], 0)
@@ -299,6 +299,9 @@ class CacheInferenceTests(unittest.TestCase):
 
 class CacheResourceTests(unittest.TestCase):
     def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.db = StudioDB(Path(self.tmp.name) / "cache-save.db")
         self.lock = threading.Lock()
         self.event = threading.Event()
         self.events = {"run": self.event}
@@ -312,7 +315,8 @@ class CacheResourceTests(unittest.TestCase):
         self.api = ui_functions(
             "_inline_cache_run", "_inline_cache_resume", "_inline_cache_process_stage",
             "_inline_cache_result_rows", "_inline_cache_stage_counts", "_inline_cache_stage_message",
-            CACHE_PAGE_SIZE=50,
+            "_inline_cache_save", "_inline_cache_save_view", "_inline_cache_result_view",
+            CACHE_PAGE_SIZE=50, DB=self.db,
             _INLINE_CACHE_PROCESS_LOCK=self.lock, _PNG_BATCH_CANCEL_LOCK=threading.Lock(),
             _PNG_BATCH_CANCEL_EVENTS=self.events, _png_batch_cancel_event=lambda key: (key, self.event),
             _workflow_settings=self.load_workflow, _transform_llm_settings=self.load_connection,
@@ -328,6 +332,49 @@ class CacheResourceTests(unittest.TestCase):
             "items": [], "errors": {}, "config": dict(action="Polish", preset="Tags", base_model="Auto",
                                                         resolved_model="resolved-model", instruction="keep scene"),
         }
+
+    def save_stage(self):
+        records = [self.db.get_prompt(self.db.save_prompt(f"raw {ident}")) for ident in (1, 2)]
+        return {
+            "tasks": [{"record": record, "source": f"source {record['id']}"} for record in records],
+            "items": [{"record": record, "result": f"processed {record['id']}",
+                       "preset": "Tags", "base_model": "resolved-model"} for record in records],
+            "errors": {str(records[0]["id"]): "stale error"}, "complete": True,
+            "config": dict(action="Polish", preset="Tags", base_model="Auto",
+                            resolved_model="resolved-model", instruction="keep scene"),
+        }
+
+    def test_saving_current_removes_matching_task_and_error_and_resume_keeps_other_result(self):
+        stage = self.save_stage()
+        selected_id = stage["tasks"][0]["record"]["id"]
+        remaining, message = self.api._inline_cache_save(stage, "当前结果", selected_id, "edited one")
+        self.assertIn("已保存", message)
+        self.assertEqual([task["record"]["id"] for task in remaining["tasks"]],
+                         [stage["tasks"][1]["record"]["id"]])
+        self.assertNotIn(str(selected_id), remaining["errors"])
+        self.assertEqual([item["record"]["id"] for item in remaining["items"]],
+                         [stage["items"][1]["record"]["id"]])
+        resumed = list(self.api._inline_cache_resume(remaining, "run"))[-1][0]
+        self.transform.assert_not_called()
+        self.assertEqual(len(resumed["items"]), 1)
+        self.assertTrue(resumed["complete"])
+
+    def test_bulk_save_uses_selected_edited_result_for_matching_item(self):
+        stage = self.save_stage()
+        selected_id = stage["items"][0]["record"]["id"]
+        self.api._inline_cache_save(stage, "全部处理结果", selected_id, "edited selected")
+        self.assertEqual(self.db.get_prompt(selected_id)["prompt"], "edited selected")
+        other_id = stage["items"][1]["record"]["id"]
+        self.assertEqual(self.db.get_prompt(other_id)["prompt"], f"processed {other_id}")
+
+    def test_bulk_save_rejects_blank_selected_edit_without_database_writes(self):
+        stage = self.save_stage()
+        selected_id = stage["items"][0]["record"]["id"]
+        before = [self.db.get_prompt(item["record"]["id"]) for item in stage["items"]]
+        remaining, message = self.api._inline_cache_save(stage, "全部处理结果", selected_id, "  ")
+        self.assertIs(remaining, stage)
+        self.assertIn("填写 Prompt", message)
+        self.assertEqual([self.db.get_prompt(item["record"]["id"]) for item in stage["items"]], before)
 
     def test_processing_freezes_settings_once_and_resume_refreshes_once(self):
         stream = self.api._inline_cache_process_stage(self.stage, "run")

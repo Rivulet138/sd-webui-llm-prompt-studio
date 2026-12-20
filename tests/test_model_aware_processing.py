@@ -51,6 +51,51 @@ class ModelAwareProcessingTests(unittest.TestCase):
         self.assertIn("retain explicitly simple backgrounds or fixed poses", instruction)
         self.assertNotEqual(instruction, "expand only the aspects the user asks to develop.")
 
+    def test_generation_contract_specifies_spatial_layout_and_checks_scene_coherence(self):
+        api, calls = self.helpers.generation_api(candidate_for("Krea 2 Natural", expanded=True))
+        result, system, status = self.helpers.invoke(
+            api,
+            "Generate",
+            request="A fox girl at a tea table with a ceramic cup and a window behind her.",
+            base_model="Krea 2",
+            preset="Krea 2 Natural",
+        )
+        self.assertTrue(result, status)
+        self.assertEqual(system, calls[0][4])
+        system = system.lower()
+        for rule in (
+            "relative to the frame and each other",
+            "key subjects, props and scene cues",
+            "left/right",
+            "held, resting, attached",
+            "support and occlusion",
+            "scale, perspective",
+            "accidental overlap",
+            "action/scene conflicts",
+            "remove optional conflicts and preserve fixed facts",
+        ):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, system)
+
+    def test_expansion_includes_scene_layout_and_conflict_review(self):
+        system = core.build_system_prompt(
+            "Krea 2 Natural", "Krea 2", "SFW", "", "", [], None, "", "",
+            core.build_operation_instruction("Expand", "Krea 2"),
+        ).lower()
+        for rule in (
+            "relative to the frame and each other",
+            "left/right",
+            "held, resting, attached",
+            "support and occlusion",
+            "scale, perspective",
+            "accidental overlap",
+            "action/scene conflicts",
+            "setting",
+            "remove optional conflicts and preserve fixed facts",
+        ):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, system)
+
     def test_polishing_contract_optimizes_model_vocabulary_and_attribute_binding(self):
         instruction = core.build_operation_instruction("Polish", "Krea 2").lower()
         for concept in ("model", "text-encoder", "tag", "natural", "attribute", "preserv"):
@@ -84,10 +129,9 @@ class ModelAwareProcessingTests(unittest.TestCase):
                         "When clothing is unspecified, design one coherent outfit",
                         "suited to the character, setting and action",
                         "garment types, coordinated colors, cut or fit, fabric or texture",
-                        "When clothing is supplied, develop only its unspecified details",
-                        "preserving garment types, colors, patterns, accessories and coverage",
-                        "Keep clothing compatible with the pose and anatomy",
-                        "only details visible in the chosen framing",
+                        "When clothing is supplied, preserve its types, colors, patterns, accessories and coverage",
+                        "developing only unspecified details visible in frame",
+                        "Keep clothing compatible with pose and anatomy",
                         "Respect explicit limits on clothing additions",
                     ):
                         self.assertIn(rule, system)
@@ -108,13 +152,13 @@ class ModelAwareProcessingTests(unittest.TestCase):
                 system = calls[0][4]
                 for rule in (
                     "one physically coherent instant with one primary action per subject",
-                    "Respect the subject's anatomy and supplied limb count",
+                    "Respect anatomy and supplied limb count",
                     "bind each active hand to its action and contact point",
                     "when both hands have different roles, explicitly distinguish them",
                     "Leave an uninvolved hand relaxed",
                     "Never assign simultaneous incompatible tasks to the same limb or imply extra limbs",
                     "Preserve explicit user actions and simplify optional invented gestures",
-                    "check limb assignments, contacts and simultaneous actions for physical consistency",
+                    "Check limb assignments, contacts and simultaneous actions",
                 ):
                     self.assertIn(rule, system)
                 self.assertEqual(user_payload(calls[0])["request"], source)

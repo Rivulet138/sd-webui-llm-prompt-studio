@@ -220,6 +220,13 @@ class ProviderThinkingReviewTests(unittest.TestCase):
         arguments.update(kwargs)
         return build_provider_request(**arguments)[1]
 
+    def test_provider_request_defaults_temperature_to_one(self):
+        payload = build_provider_request(
+            provider="DeepSeek", endpoint="https://example.invalid", model="deepseek-chat",
+            api_key="test-key", system="system", user="prompt",
+        )[1]
+        self.assertEqual(payload["temperature"], 1.0)
+
     def test_none_omits_thinking_controls_for_all_three_providers(self):
         for provider, model in (("Anthropic", "claude-sonnet-4-5"),
                                 ("Anthropic", "claude-sonnet-4-6"),

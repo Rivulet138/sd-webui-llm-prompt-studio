@@ -174,6 +174,8 @@ class PromptReviewFixTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][6], 0.0)
         self.assertIn("return ONLY one concise English expansion", system)
+        self.assertIn("state its useful placement", system)
+        self.assertIn("scene geometry, scale, perspective", system)
 
     def test_inline_retry_keeps_delta_contract_and_zero_temperature(self):
         api, calls = self.generation_api(["reading; sunlight", "reading, sunlight"])

@@ -144,8 +144,12 @@ class KemonomimiPromptTests(unittest.TestCase):
             "圆润幼态的脸颊", "清澈大眼", "完整得体的服装", "避免性化",
             "未指定时每条只选择一种", "不机械添加尾巴", "明确的幻想种族设定",
             "人物占据主要画面", "最多一个关键道具", "只写一个完整画面",
+            "明确角色在画面中的主要位置", "相对角色、画框及彼此的位置",
+            "接触和受何处支撑", "比例、透视、景深", "意外遮挡", "简化自行添加的细节",
         ):
             self.assertIn(rule, template)
+        self.assertIn("相对画框及彼此的位置", api.GENERAL_CREATIVE_REQUEST_TEMPLATE)
+        self.assertIn("避免穿模、无支撑漂浮", api.GENERAL_CREATIVE_REQUEST_TEMPLATE)
 
     def test_reference_category_exclusions_override_category_hints(self):
         for name in ("人物/表情", "物品/场景道具", "服饰/颜色"):

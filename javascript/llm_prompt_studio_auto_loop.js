@@ -111,12 +111,6 @@
         "覆盖": "replace",
         "正面 Prompt": "txt2img",
     });
-    const inspirationRequests = [
-        "日常生活场景", "校园时光场景", "节庆活动场景", "奇幻冒险场景",
-        "科幻探索场景", "自然观察场景", "城市夜景场景", "旅行见闻场景",
-        "运动瞬间场景", "职业工作场景", "传统文化场景", "海边度假场景",
-        "森林秘境场景", "未来都市场景", "温馨居家场景",
-    ];
     let backgroundTimer = undefined;
 
     function enablePluginKeepAlive() {
@@ -513,13 +507,6 @@
         clearRunRegistry(run);
     }
 
-    function freezeBasePrompt(run, target, targetInput) {
-        if (!Object.prototype.hasOwnProperty.call(run.basePrompts, target)) {
-            run.basePrompts[target] = String(targetInput?.value || "");
-        }
-        return run.basePrompts[target];
-    }
-
 
 
 
@@ -617,11 +604,37 @@
         return true;
     }
 
+    function promptTopLevelPositions(value) {
+        const positions = [];
+        const stack = [];
+        const pairs = { "(": ")", "[": "]", "<": ">" };
+        let escaped = false;
+        for (let index = 0; index < value.length; index++) {
+            const char = value[index];
+            positions.push(!stack.length && !escaped);
+            if (escaped) escaped = false;
+            else if (char === "\\") escaped = true;
+            else if (Object.hasOwn(pairs, char)) stack.push(pairs[char]);
+            else if (Object.values(pairs).includes(char) && (!stack.length || stack.pop() !== char)) return null;
+        }
+        positions.push(!stack.length && !escaped);
+        return stack.length || escaped ? null : positions;
+    }
+
     function splitPromptParts(value) {
-        return String(value || "")
-            .split(/\s*,\s*|\r?\n/)
-            .map((part) => part.trim())
-            .filter(Boolean);
+        const text = String(value || "");
+        const positions = promptTopLevelPositions(text);
+        if (!positions) return text.trim() ? [text.trim()] : [];
+        const parts = [];
+        let start = 0;
+        for (let index = 0; index < text.length; index++) {
+            if (positions[index] && ",\r\n".includes(text[index])) {
+                if (text.slice(start, index).trim()) parts.push(text.slice(start, index).trim());
+                start = index + 1;
+            }
+        }
+        if (text.slice(start).trim()) parts.push(text.slice(start).trim());
+        return parts;
     }
 
     function promptPartKey(value) {
@@ -640,22 +653,39 @@
 
     function removePromptOverlap(source, generated) {
         const sourceText = String(source || "").trim();
-        const generatedText = String(generated || "").trim();
+        let generatedText = String(generated || "").trim();
+        if (!generatedText || !sourceText) return generatedText;
+        if (canonicalPrompt(sourceText) === canonicalPrompt(generatedText)) return "";
+
+        const sourcePositions = promptTopLevelPositions(sourceText);
+        const generatedPositions = promptTopLevelPositions(generatedText);
+        if (!sourcePositions || !generatedPositions) return generatedText;
+
+        // Match original offsets, and only remove echoes spanning complete groups.
+        const escaped = sourceText.split(/\s+/).map(part => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+");
+        const boundary = /[.!?。！？]$/.test(sourceText) ? "(?=$|[,;\\r\\n]|\\s)" : "(?=$|[,;\\r\\n])";
+        const echo = new RegExp("(^|[,;\\r\\n]\\s*)" + escaped + boundary, "ig");
+        for (const match of generatedText.matchAll(echo)) {
+            const start = match.index + match[1].length;
+            if (!generatedPositions[match.index] || !generatedPositions[start] || !generatedPositions[match.index + match[0].length]) continue;
+            let end = match.index + match[0].length;
+            const separator = generatedText.slice(end).match(/^[,;\r\n]\s*/);
+            if (separator) end += separator[0].length;
+            generatedText = (generatedText.slice(0, start) + generatedText.slice(end)).replace(/^[\s,;:]+|[\s,;:]+$/g, "").trim();
+            break;
+        }
         if (!generatedText) return "";
-        if (!sourceText || canonicalPrompt(sourceText) === canonicalPrompt(generatedText)) return sourceText ? "" : generatedText;
-        const sourceKey = canonicalPrompt(sourceText);
-        const generatedKey = canonicalPrompt(generatedText);
-        if (sourceKey.length >= 24 && generatedKey.includes(sourceKey)) {
-            const escaped = sourceText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+");
-            const overlap = generatedText.replace(new RegExp(escaped, "i"), "");
-            if (canonicalPrompt(overlap)) return overlap.replace(/^[\s,;:]+|[\s,;:]+$/g, "").trim();
-        }
-        if (generatedKey.startsWith(sourceKey)) {
-            return generatedText.slice(sourceText.length).replace(/^[\s,;:]+/, "").trim();
-        }
-        const sourceParts = new Set(uniquePromptParts(sourceText).map(promptPartKey));
-        const generatedParts = uniquePromptParts(generatedText).filter((part) => !sourceParts.has(promptPartKey(part)));
-        return generatedParts.join(", ").trim();
+
+        const partKey = value => {
+            let item = canonicalPrompt(value);
+            const weighted = item.match(/^\(\s*([^():,]+?)\s*:\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*\)$/);
+            if (weighted) item = weighted[1].trim();
+            return item.replace(/_/g, " ").replace(/\s+/g, " ").trim();
+        };
+        const sourceParts = new Set(splitPromptParts(sourceText).map(partKey));
+        const generatedParts = splitPromptParts(generatedText);
+        const remaining = generatedParts.filter(part => !sourceParts.has(partKey(part)));
+        return remaining.length === generatedParts.length ? generatedText : remaining.join(", ").trim();
     }
 
     function composePrompt(basePrompt, generated, mode, marker) {
@@ -667,13 +697,13 @@
             throw new Error("Prompt 缺少插入标记，请添加标记或更换写入方式");
         }
         const delta = removePromptOverlap(base, generated);
+        if (mode === "marker") {
+            const token = String(marker || "{{LLM}}").trim() || "{{LLM}}";
+            return base.split(token).join(delta);
+        }
         if (!delta) return base;
         const join = (left, right) => [String(left || "").trim().replace(/[\s,]+$/, ""), String(right || "").trim().replace(/^[\s,]+/, "")].filter(Boolean).join(", ");
         if (mode === "append_start") return join(delta, base);
-        if (mode === "marker") {
-            const token = String(marker || "{{LLM}}").trim() || "{{LLM}}";
-            if (base.includes(token)) return base.replace(token, delta);
-        }
         return join(base, delta);
     }
 
@@ -786,17 +816,6 @@
         return String(data.prompt).trim();
     }
 
-    async function generateAutoLoopPrompt(config, run) {
-        const data = await requestPromptApi(run, "auto-loop-generate", {
-            request: String(config.request || ""),
-            model_preset: normalizeChoiceValue(sharedWorkflowValue("model_preset", config.modelPreset || "Pony / Illustrious")),
-            preset: normalizeChoiceValue(config.preset, "Danbooru Tags"),
-            base_model: normalizeChoiceValue(config.baseModel, "Pony / Illustrious"),
-            safety: normalizeChoiceValue(config.safety, "SFW"),
-            cache_result: Boolean(config.cacheResult),
-        });
-        return String(data.prompt).trim();
-    }
 
     async function runForgeGeneration(tab, run, generate, afterClick = null) {
         const beforeStatus = String(find(`${tab}_status`)?.textContent || "");
@@ -951,6 +970,8 @@
         const [slot, source] = sourceKey.split(":");
         const processed = source === "processed_cache";
         const cursors = processed ? processedCacheCursors : inlineCacheCursors;
+        const nativeState = nativeCacheUiState(slot);
+        if (nativeState.snapshot?.cursors) nativeState.snapshot.cursors[source] = cursorValue;
         // Native Cache has already committed this cursor in the backend. The
         // browser copy is display/legacy compatibility only; the next native
         // prepare request deliberately sends null unless the user edits the
@@ -1671,42 +1692,6 @@
         const cursor = persistedCacheCursor(normalizedSlot, source === "processed_cache");
         showCacheCursor(normalizedSlot, cursor);
         return cursor;
-    }
-
-    function writePrompt(prompt, target, mode, basePrompt = "") {
-        const targetInput = root().querySelector(`#${target}_prompt textarea, #${target}_prompt input`);
-        if (!targetInput) throw new Error(`未找到 ${target} Prompt 输入框`);
-        // Ranbooru semantics: every cycle combines the frozen base with only this cycle's prompt.
-        const next = mode === "append" && String(basePrompt).trim()
-            ? `${String(basePrompt).replace(/[\s,]+$/, "")}, ${String(prompt).replace(/^[\s,]+/, "")}`
-            : String(prompt).trim();
-        setValue(`${target}_prompt`, next);
-        notifyPromptProgrammaticChange(target, next);
-        targetInput.focus({ preventScroll: true });
-        return next;
-    }
-
-    function parseRequests(value) {
-        const seen = new Set();
-        let duplicateCount = 0;
-        const requests = [];
-        for (const rawItem of String(value || "").split(/\r?\n/)) {
-            const item = rawItem.trim();
-            if (!item || item.startsWith("#")) continue;
-            const id = canonicalPrompt(item);
-            if (seen.has(id)) duplicateCount += 1;
-            seen.add(id);
-            requests.push(item);
-        }
-        return { requests, duplicateCount };
-    }
-
-    function randomInspirationRequest(previous = "") {
-        const candidates = inspirationRequests.filter((item) => item !== previous);
-        const pool = candidates.length ? candidates : inspirationRequests;
-        const topic = pool[Math.floor(Math.random() * pool.length)];
-        const nonce = Math.random().toString(36).slice(2, 8);
-        return `请围绕${topic}创作一条完整、可直接生图的单图 Prompt；主动补足动作、表情、服装、道具、环境、构图、镜头、时间天气和光线；本轮变化标识 ${nonce}`;
     }
 
 

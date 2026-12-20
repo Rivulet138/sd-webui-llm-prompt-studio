@@ -46,7 +46,8 @@ class OptionalTemplateTests(unittest.TestCase):
 
     def test_enabled_template_is_appended_once(self):
         request = self.api._request_with_template("one cat", "general", True)
-        self.assertTrue(request.startswith("one cat\n\nDescribe one scene."))
+        self.assertTrue(request.startswith("one cat\n\nOPTIONAL TEMPLATE DIRECTION"))
+        self.assertIn("Describe one scene.", request)
         self.assertEqual(self.api._request_with_template(request, "general", True), request)
 
     def test_disabled_template_preserves_user_request(self):
@@ -62,6 +63,7 @@ class OptionalTemplateTests(unittest.TestCase):
     def test_inline_api_ignores_selection_until_explicitly_enabled(self):
         api, generate, *_ = frontend_tests.LiveModelSelectionTests().api()
         api._api_inline_generate.__globals__["_request_with_template"] = self.api._request_with_template
+        api._api_inline_generate.__globals__["_template_preserves_fixed_prompt"] = lambda *_args: True
         for enabled in (None, False, True):
             with self.subTest(enabled=enabled):
                 payload = {"slot": "txt2img", "request": "one cat", "template": "general"}

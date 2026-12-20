@@ -16,10 +16,13 @@ POLICY_MARKERS = (
     "TASK AND FORMAT.",
     "<model_preset> defines output shape, order, vocabulary",
     "USER AUTHORITY.",
-    "Treat both as equally authoritative",
+    "Templates are optional direction below the request and model preset",
     "REFERENCES.",
     "BATCH.",
-    "Preserve explicit facts, counts, negations, spatial relations, weights and technical tokens",
+    "Treat compatible `deterministic_constraints` as verbatim hard constraints",
+    "SCENE COHERENCE. For Generate and Expand",
+    "Place key subjects, props and scene cues",
+            "Avoid accidental overlap, intersections",
 )
 
 
@@ -82,12 +85,13 @@ class OperationContractTests(unittest.TestCase):
 
 class PromptBudgetTests(unittest.TestCase):
     def test_system_prompt_stays_within_budget(self):
-        for preset in PRESETS:
-            for model in MODEL_PRESET_GUIDANCE:
-                system = build_system_prompt(
-                    preset, model, "NSFW", "injection", "requirement", [], ["term"],
-                    "", "", build_operation_instruction("Generate", model))
-                self.assertLess(len(system), 5500, f"{preset}/{model}")
+        for action in ("Generate", "Expand"):
+            for preset in PRESETS:
+                for model in MODEL_PRESET_GUIDANCE:
+                    system = build_system_prompt(
+                        preset, model, "NSFW", "injection", "requirement", [], ["term"],
+                        "", "", build_operation_instruction(action, model))
+                    self.assertLess(len(system), 5500, f"{action}/{preset}/{model}")
 
 
 class UiPromptTests(unittest.TestCase):
@@ -119,7 +123,7 @@ class UiPromptTests(unittest.TestCase):
         self.assertIn("CREATIVE SCOPE.", PROMPT_POLICY_V3)
         self.assertIn("Generate and Expand authorize concrete creative completion", PROMPT_POLICY_V3)
         self.assertIn("Convert and Polish preserve supplied image content", PROMPT_POLICY_V3)
-        self.assertIn("Preserve explicit facts, counts, negations, spatial relations, weights and technical tokens", PROMPT_POLICY_V3)
+        self.assertIn("Treat compatible `deterministic_constraints` as verbatim hard constraints", PROMPT_POLICY_V3)
         self.assertNotIn("TAG FIDELITY", PROMPT_POLICY_V3)
 
     def test_inline_contract_keeps_token_exclusion_and_conciseness(self):
@@ -130,7 +134,7 @@ class UiPromptTests(unittest.TestCase):
     def test_batch_contract_keeps_recipe_conditional(self):
         self.assertIn("Use a listed hint only when it naturally supports this one image", self.source)
         self.assertIn("drop that item without replacement instead of changing the fixed content", self.source)
-        self.assertIn("Use only lenses allowed by the request", self.source)
+        self.assertIn("Use only when compatible with fixed facts, actions and setting and allowed by the request", self.source)
         self.assertIn("Vary only dimensions the user leaves open", PROMPT_POLICY_V3)
 
 

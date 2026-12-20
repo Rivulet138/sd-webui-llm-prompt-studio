@@ -7,7 +7,7 @@ import unittest
 import test_generation_processing as generation_tests
 import test_prompt_review_fixes as review_tests
 from test_queue_regressions import ui_functions
-from prompt_studio_core import regional_format
+from prompt_studio_core import regional_format, remove_prompt_overlap
 
 
 class FixedPromptGenerationTests(unittest.TestCase):
@@ -40,6 +40,26 @@ class FixedPromptGenerationTests(unittest.TestCase):
         self.assertIn("INLINE VARIATION REQUEST:", call.args[0])
         self.assertTrue(call.kwargs["inline_delta"])
         self.assertEqual(call.args[21], "Plain Prompt")
+
+    def test_model_echo_of_fixed_tags_is_removed_before_composition(self):
+        echoed = self.fixed + ", " + self.delta
+        self.batch.generate.return_value = (echoed, "system", "完成")
+        outputs = self.generate()
+        self.assertEqual(outputs[-1][6]["value"][0][2], self.expected())
+        self.assertEqual(self.batch.raw_db.list_prompts()[0]["prompt"], self.expected())
+
+    def test_model_echo_of_fixed_natural_prompt_is_removed_before_composition(self):
+        fixed = "A girl reading beside a window."
+        delta = "She smiles in the soft daylight."
+        self.batch.generate.return_value = (fixed + " " + delta, "system", "完成")
+        outputs = self.generate(preset="Krea 2 Natural", base_prompt=fixed)
+        self.assertEqual(outputs[-1][6]["value"][0][2], fixed + "\n" + delta)
+
+    def test_weighted_fixed_tag_alias_is_removed_before_composition(self):
+        fixed = "(blue_eyes:1.35), 1girl"
+        self.batch.generate.return_value = ("blue_eyes, 1girl, smiling", "system", "完成")
+        outputs = self.generate(base_prompt=fixed)
+        self.assertEqual(outputs[-1][6]["value"][0][2], fixed + ", smiling")
 
     def test_result_library_receives_same_combined_prompt(self):
         outputs = self.generate(destination="processed_cache")
@@ -189,3 +209,28 @@ class FixedPromptGenerationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PromptOverlapContractTests(unittest.TestCase):
+    def test_shared_overlap_cases(self):
+        cases = json.loads(Path(__file__).with_name("prompt_overlap_cases.json").read_text(encoding="utf-8"))
+        for case in cases:
+            with self.subTest(case=case["name"]):
+                self.assertEqual(remove_prompt_overlap(case["source"], case["generated"]), case["expected"])
+
+
+class NativePromptCompositionTests(unittest.TestCase):
+    def test_append_removes_fixed_echo(self):
+        from prompt_studio_native_cache import merge_prompt
+        for mode, expected in [('append_end', 'masterpiece, cat'), ('append_start', 'cat, masterpiece')]:
+            self.assertEqual(merge_prompt('masterpiece', 'masterpiece, cat', mode, ''), expected)
+            self.assertEqual(merge_prompt('masterpiece', 'masterpiece', mode, ''), 'masterpiece')
+
+    def test_marker_replaces_every_occurrence_literally(self):
+        from prompt_studio_native_cache import merge_prompt
+        self.assertEqual(merge_prompt('masterpiece, {{LLM}} / {{LLM}}', 'masterpiece, $& cat', 'marker', ''),
+                         'masterpiece, $& cat / $& cat')
+        self.assertEqual(merge_prompt('{{LLM}} / {{LLM}}', '', 'marker', ''), ' / ')
+        self.assertEqual(merge_prompt('cat', 'cat, cat', 'replace', ''), 'cat, cat')
+        with self.assertRaises(ValueError):
+            merge_prompt('cat', 'dog', 'marker', '')

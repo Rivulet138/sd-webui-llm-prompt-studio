@@ -17,7 +17,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from prompt_studio_core import MODEL_PRESET_FORMATS, StudioDB, prompt_rule
+from prompt_studio_core import MODEL_PRESET_FORMATS, StudioDB, prompt_rule, remove_prompt_overlap
 from prompt_studio_core import normalize_sampling
 from prompt_studio_native_cache import extract_claim, merge_prompt, validate_slot
 
@@ -36,8 +36,11 @@ def ui_functions(*names, constants=(), **context):
         "INLINE_DELTA_DIRECTIVE", "_COMPLETE_PROMPT_CONTRACT", "_RUNTIME_PROMPTS",
     }
     selected = []
+    requested_names = set(names)
+    if "_api_inline_generate" in requested_names:
+        requested_names.add("_template_preserves_fixed_prompt")
     for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in requested_names:
             selected.append(node)
         elif wanted_constants and isinstance(node, (ast.Assign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
@@ -45,7 +48,7 @@ def ui_functions(*names, constants=(), **context):
                 selected.append(node)
     selected.sort(key=lambda node: (node.lineno, node.col_offset))
     namespace = dict(Any=Any, StudioDB=StudioDB, MODEL_PRESET_FORMATS=MODEL_PRESET_FORMATS, threading=threading, time=time, json=json, re=re,
-                     hashlib=hashlib, uuid=uuid, prompt_rule=prompt_rule,
+                     hashlib=hashlib, uuid=uuid, prompt_rule=prompt_rule, remove_prompt_overlap=remove_prompt_overlap,
                      LOGGER=logging.getLogger("queue-test"), MAX_SERVER_QUEUE_REQUESTS=5000)
     namespace.update(context)
     exec(compile(ast.Module(body=selected, type_ignores=[]), str(ROOT / "scripts/prompt_studio_ui.py"), "exec"), namespace)  # noqa: S102 - loads selected repository functions into an isolated test namespace
@@ -63,6 +66,89 @@ class WD14LifecycleTests(unittest.TestCase):
         unload.side_effect = RuntimeError("already closed")
         self.assertEqual(api._wd14_release_after_batch(), "")
         unload.assert_called_once_with()
+
+
+class QueueWorkerExitTests(unittest.TestCase):
+    def test_pending_job_keeps_worker_alive_and_empty_queue_releases_reference(self):
+        pending = True
+        database = SimpleNamespace(has_pending_server_queue_jobs=lambda: pending)
+        api = ui_functions(
+            "_server_queue_worker_should_stop",
+            DB=database,
+            _SERVER_QUEUE_START_LOCK=threading.Lock(),
+            _SERVER_QUEUE_THREAD=threading.current_thread(),
+        )
+        self.assertFalse(api._server_queue_worker_should_stop())
+        self.assertIs(api._SERVER_QUEUE_THREAD, threading.current_thread())
+        pending = False
+        self.assertTrue(api._server_queue_worker_should_stop())
+        self.assertIsNone(api._server_queue_worker_should_stop.__globals__["_SERVER_QUEUE_THREAD"])
+
+
+    def test_enqueue_after_idle_check_starts_replacement_worker(self):
+        checked = threading.Event()
+        finish_check = threading.Event()
+        pending_committed = threading.Event()
+        started = threading.Event()
+        pending = {"value": False}
+
+        def has_pending_jobs():
+            observed = pending["value"]
+            checked.set()
+            self.assertTrue(finish_check.wait(2))
+            return observed
+
+        class WorkerThread:
+            def __init__(self, target, name, daemon):
+                self.target = target
+                self.name = name
+                self.daemon = daemon
+
+            def is_alive(self):
+                return False
+
+            def start(self):
+                started.set()
+
+        database = SimpleNamespace(
+            has_pending_server_queue_jobs=has_pending_jobs,
+            recover_server_queue=lambda **kwargs: 0,
+        )
+        api = ui_functions(
+            "_server_queue_worker_should_stop", "_ensure_server_queue_worker",
+            DB=database,
+            threading=SimpleNamespace(current_thread=threading.current_thread, Thread=WorkerThread),
+            _SERVER_QUEUE_START_LOCK=threading.Lock(),
+            _SERVER_QUEUE_THREAD=None,
+            _server_queue_worker=lambda: None,
+            SERVER_QUEUE_PENDING_TTL=3600,
+        )
+        stop_result = []
+
+        def stop_worker():
+            api._SERVER_QUEUE_THREAD = threading.current_thread()
+            stop_result.append(api._server_queue_worker_should_stop())
+
+        stopping = threading.Thread(target=stop_worker)
+        stopping.start()
+        self.assertTrue(checked.wait(2))
+
+        def enqueue_after_check():
+            pending["value"] = True
+            pending_committed.set()
+            api._ensure_server_queue_worker()
+
+        enqueueing = threading.Thread(target=enqueue_after_check)
+        enqueueing.start()
+        self.assertTrue(pending_committed.wait(2))
+        finish_check.set()
+        stopping.join(2)
+        enqueueing.join(2)
+        self.assertFalse(stopping.is_alive())
+        self.assertFalse(enqueueing.is_alive())
+        self.assertEqual(stop_result, [True])
+        self.assertTrue(started.is_set())
+        self.assertTrue(pending["value"])
 
 
 class QueueDatabaseTests(unittest.TestCase):
@@ -879,6 +965,46 @@ class NativeCacheContextTests(unittest.TestCase):
             self.assertFalse(self.api._native_cache_state("txt2img")["config"]["cache_enabled"])
         with self.assertRaises(ValueError):
             self.api._native_cache_state("other", config)
+
+    def test_different_loader_tokens_in_one_batch_fail_before_cursor_commit(self):
+        records = self.db.list_prompts(limit=None)
+        self.db.edit_prompts([records[0]], "prompt", "set", "", "<lora:cat_style:0.6>")
+        self.db.edit_prompts([records[1]], "prompt", "set", "", "<lora:dog_style:0.9>")
+        prepared = self.prepare(total_images=2)
+        processing = self.StableDiffusionProcessingTxt2Img()
+        processing.prompt = "base" + self.marker(prepared["token"])
+        processing.batch_size, processing.n_iter = 2, 1
+        with self.assertRaisesRegex(ValueError, "不同 LoRA"):
+            self.api.apply_native_cache_context(processing)
+        self.assertEqual(self.db.get_native_cache_job(prepared["token"])["state"], "pending")
+        self.assertIsNone(self.db.get_native_cache_cursor("txt2img", "cache"))
+
+    def test_loader_profile_mismatch_is_rejected_for_both_slots_and_mixed_loader_shapes(self):
+        records = self.db.list_prompts(limit=None)
+        cases = (
+            ("<lora:cat:0.7>", "<lora:dog:0.8>"),
+            ("portrait", "portrait, <lora:cat:0.7>"),
+            ("<lyco:cat:0.7>", "<hypernet:dog:0.8>"),
+            ("<lora:cat:0.7>", "<lyco:dog:0.8>"),
+        )
+        for slot in ("txt2img", "img2img"):
+            processing_type = (
+                self.StableDiffusionProcessingTxt2Img if slot == "txt2img"
+                else self.StableDiffusionProcessingImg2Img
+            )
+            for first_prompt, second_prompt in cases:
+                with self.subTest(slot=slot, first=first_prompt, second=second_prompt):
+                    records = self.db.list_prompts(limit=None)
+                    self.db.edit_prompts([records[0]], "prompt", "set", "", first_prompt)
+                    self.db.edit_prompts([records[1]], "prompt", "set", "", second_prompt)
+                    prepared = self.prepare(slot=slot, total_images=2)
+                    processing = processing_type()
+                    processing.prompt = "base" + self.marker(prepared["token"])
+                    processing.batch_size, processing.n_iter = 2, 1
+                    with self.assertRaisesRegex(ValueError, "不同 LoRA"):
+                        self.api.apply_native_cache_context(processing)
+                    self.assertEqual(self.db.get_native_cache_job(prepared["token"])["state"], "pending")
+                    self.assertIsNone(self.db.get_native_cache_cursor(slot, "cache"))
 
     def test_selectable_script_and_changed_batch_shape_are_rejected(self):
         with self.assertRaises(ValueError):

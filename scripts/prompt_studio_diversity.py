@@ -102,6 +102,12 @@ CONCEPT_ALIASES = {
     "front_facing": "front_facing", "three_quarter": "three_quarter", "low_angle": "low_angle", "high_angle": "high_angle",
     "temple": "shrine", "shrine": "shrine", "sanctuary": "shrine", "shrine_gate": "shrine",
     "umbrella": "umbrella", "parasol": "umbrella", "rain_umbrella": "umbrella",
+    "reading": "read", "read": "read", "studying": "read", "study": "read",
+    "writing": "write", "write": "write", "sketching": "draw", "drawing": "draw",
+    "draw": "draw", "waving": "wave", "wave": "wave", "pointing": "point", "point": "point",
+    "漫步": "walk", "散步": "walk", "步行": "walk", "跑步": "run", "奔跑": "run",
+    "站立": "stand", "站着": "stand", "坐着": "sit", "坐姿": "sit", "跪姿": "kneel",
+    "拿着": "hold", "握着": "hold", "持有": "hold", "特写": "portrait", "近景": "portrait",
 }
 
 DEFAULT_SIMILARITY = 0.55
