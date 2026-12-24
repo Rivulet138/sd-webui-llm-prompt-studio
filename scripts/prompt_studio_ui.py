@@ -36,9 +36,7 @@ from prompt_studio_diversity import (
     CONCEPT_ALIASES as _DIVERSITY_CONCEPT_ALIASES,
     SKELETON_WORDS as _DIVERSITY_SKELETON_WORDS,
     STOP_TOKENS as _DIVERSITY_STOP_TOKENS,
-    diversity_report,
     duplicate_clusters as _duplicate_clusters,
-    format_report,
 )
 
 from prompt_studio_core import (
@@ -57,6 +55,7 @@ DB = StudioDB()
 RESULT_DB = StudioDB(PROCESSED_DB_PATH)
 CREDENTIALS = CredentialStore()
 LOGGER = logging.getLogger(__name__)
+_WILDCARD_INDEX_STATUS = "词库尚未索引。"
 _PROMPT_RULE_SETTINGS_KEY = "prompt_rules_v1"
 _PROMPT_RULE_SETTINGS_LOCK = threading.Lock()
 set_prompt_rule_overrides(DB.get_setting(_PROMPT_RULE_SETTINGS_KEY, {}))
@@ -122,8 +121,8 @@ DEFAULT_LLM_SETTINGS = {
     "weights_path": "",
     "model_version": "",
 }
-LLM_CONNECTION_SETTINGS_VERSION = 7
-TRANSFORM_LLM_SETTINGS_VERSION = 2
+LLM_CONNECTION_SETTINGS_VERSION = 8
+TRANSFORM_LLM_SETTINGS_VERSION = 3
 TRANSFORM_LLM_SETTINGS_KEY = "transform_llm_settings_v1"
 MAX_SERVER_QUEUE_REQUESTS = 5000
 SERVER_QUEUE_PENDING_TTL = 6 * 60 * 60
@@ -148,7 +147,7 @@ KEMONOMIMI_TEMPLATE = """围绕原始 Prompt 生成一条可直接用于扩散�
 只写单图：遵守当前输出预设的字数与格式；不新增风格、媒介、画质或艺术家词。"""
 INLINE_DELTA_DIRECTIVE = """INLINE PROMPT CONTRACT:
 Never echo the source Prompt twice.
-When FIXED PROMPT is non-empty it is immutable source text: return ONLY one concise English expansion to append after it, never a rewritten or repeated source prompt.
+When FIXED PROMPT is non-empty it is immutable source text: return ONLY one concise English expansion to append after it, never a rewritten or repeated source prompt. Do not repeat its meaning using a paraphrase, especially fixed character appearance or clothing.
 Do not alter, translate, duplicate or include any technical token (for example <lora:...>) or trigger word from the fixed prompt; those are excluded from semantic variation.
 Vary only aspects explicitly open to variation in the user's request, without contradicting the fixed text. Do not add unrelated subjects, props, settings, weather or lighting merely for variety.
 When adding a key object or scene detail, state its useful placement and contact or support relation to the subject or setting. Check that additions do not conflict with the fixed prompt, action, scene geometry, scale, perspective or intentional visibility; omit optional details that would create an incoherent image.
@@ -783,24 +782,6 @@ def _prompt_preview_text() -> str:
     except Exception as error:
         LOGGER.exception("生成系统提示词预览失败")
         return f"预览失败：{_safe_error(error)}"
-
-
-def _diversity_report_markdown(limit=500) -> str:
-    """Read-only diversity report over the cached prompt library."""
-    try:
-        count = max(10, min(int(limit or 500), 5000))
-        texts = [
-            str(record.get("prompt") or "").strip()
-            for record in DB.list_prompts(limit=count)
-        ]
-        texts = [text for text in texts if text]
-        if not texts:
-            return "缓存为空，暂无统计。"
-        report = diversity_report(texts)
-        return "**缓存库多样性**（最近 %d 条）\n\n```\n%s\n```" % (len(texts), format_report(report))
-    except Exception as error:
-        LOGGER.exception("多样性统计失败")
-        return f"统计失败：{_safe_error(error)}"
 
 
 def _content_similarity(left: str, right: str, stable_source: str = "") -> float:
@@ -1496,7 +1477,13 @@ def _enqueue_server_queue(payload: dict[str, Any], cancel_event=None) -> dict[st
         **{key: workflow[key] for key in ("remove_bad", "remove_terms", "shuffle", "spaces", "max_tags", "structured_mode", "region_count", "save_score")},
         "cache_result": True, "target": target, "direct_prompt": False, "generation_settings": {}, "source": "",
     }
-    merged.update({key: value for key, value in config.items() if key in merged and key not in {"provider", "endpoint", "model"}})
+    merged.update({
+        key: value for key, value in config.items()
+        if key in merged and key not in {"provider", "endpoint", "model", "target"}
+    })
+    # The top-level target is the queue contract. Do not let an arbitrary
+    # nested config value change where an already validated request runs.
+    merged["target"] = target
     for key, default in (("direct_prompt", False), ("cache_result", True), ("send_temperature", True),
                          ("remove_bad", True), ("shuffle", False), ("spaces", False)):
         merged[key] = _coerce_bool(merged.get(key), default)
@@ -1564,7 +1551,6 @@ def _as_rows(records: list[dict[str, Any]]) -> list[list[Any]]:
     return [[
         row.get("visible_position", ""), row["id"], row["output_mode"], row["base_model"],
         _prompt_preview(row["prompt"]),
-        row.get("source_kind", ""),
     ] for row in records[:CACHE_PAGE_SIZE]]
 
 
@@ -1586,10 +1572,6 @@ def _cache_records(query: str = "", min_score: float = 0, output_mode: str = "�
         output_mode="" if normalized_output_mode == "全部" else normalized_output_mode,
         base_model="" if normalized_base_model == "全部" else normalized_base_model,
     )
-
-
-def _refresh_cache(query: str = "", min_score: float = 0, output_mode: str = "全部", base_model: str = "全部", page=1):
-    return _cache_page_update(query, min_score, output_mode, base_model, page)[:3]
 
 
 def _cache_page_update(query="", min_score=0, output_mode="全部", base_model="全部", page=1):
@@ -1639,7 +1621,7 @@ def _apply_cache_edit(operation, find, value, query, min_score, output_mode, bas
 
 
 def _clear_cache_filters():
-    table, choices, status = _refresh_cache()
+    table, choices, status, _ = _cache_page_update()
     return "", 0, "全部", "全部", table, choices, status
 
 
@@ -1786,14 +1768,23 @@ def _connection_store() -> dict[str, Any]:
     stored = DB.get_setting("llm_connections_v2", {}) or {}
     if not isinstance(stored, dict) or not isinstance(stored.get("providers"), dict):
         return {"version": LLM_CONNECTION_SETTINGS_VERSION, "active_provider": "", "providers": {}}
-    providers = {
-        _canonical_provider(provider): values
-        for provider, values in stored["providers"].items()
-        if _canonical_provider(provider) in PROVIDER_PROFILES and isinstance(values, dict)
-    }
+    try:
+        stored_version = int(stored.get("version") or 0)
+    except (TypeError, ValueError):
+        stored_version = 0
+    reset_legacy_temperature = stored_version < LLM_CONNECTION_SETTINGS_VERSION
+    providers = {}
+    for provider, values in stored["providers"].items():
+        canonical_provider = _canonical_provider(provider)
+        if canonical_provider not in PROVIDER_PROFILES or not isinstance(values, dict):
+            continue
+        normalized_values = dict(values)
+        if reset_legacy_temperature:
+            normalized_values["temperature"] = 1.0
+        providers[canonical_provider] = normalized_values
     active_provider = _canonical_provider(stored.get("active_provider"))
     normalized = {
-        "version": stored.get("version") or LLM_CONNECTION_SETTINGS_VERSION,
+        "version": LLM_CONNECTION_SETTINGS_VERSION,
         "active_provider": active_provider if active_provider in PROVIDER_PROFILES else "",
         "providers": providers,
     }
@@ -1886,6 +1877,14 @@ def _transform_llm_settings() -> dict[str, Any]:
             "reasoning_effort": "",
         }
         DB.set_setting(TRANSFORM_LLM_SETTINGS_KEY, saved)
+    else:
+        try:
+            stored_version = int(saved.get("version") or 0)
+        except (TypeError, ValueError):
+            stored_version = 0
+        if stored_version < TRANSFORM_LLM_SETTINGS_VERSION:
+            saved = {**saved, "version": TRANSFORM_LLM_SETTINGS_VERSION, "temperature": 1.0}
+            DB.set_setting(TRANSFORM_LLM_SETTINGS_KEY, saved)
 
     provider = _canonical_provider(saved.get("provider") or base["provider"])
     if provider not in PROVIDER_PROFILES:
@@ -2000,6 +1999,16 @@ def _load_transform_settings():
     )
 
 
+
+def _load_cache_inference_settings():
+    settings = _transform_llm_settings()
+    return (
+        settings["temperature"], settings["top_p"], settings["top_k"], settings["max_tokens"],
+        settings["timeout"], settings["retry_count"], settings["thinking_enabled"],
+        settings["send_temperature"], settings["thinking_budget"], settings["reasoning_effort"],
+    )
+
+
 def _test_transform_connection(
     provider, endpoint, model, api_key, temperature, timeout, max_tokens,
     send_temperature, retry_count, thinking_enabled=False, thinking_budget=0,
@@ -2013,18 +2022,24 @@ def _test_transform_connection(
     return result.replace("连接成功", "处理连接成功", 1)
 
 
-def _discover_transform_models(provider, endpoint, api_key, timeout):
+def _discover_transform_models(provider, endpoint, api_key, timeout, current_model=""):
+    current = str(current_model or "").strip()
+    if not current:
+        current = str(_transform_llm_settings().get("model") or "").strip()
     try:
-        settings = _transform_llm_settings()
         resolved_key = CREDENTIALS.resolve(api_key, _canonical_provider(provider), endpoint)
         models = discover_provider_models(
             _canonical_provider(provider), endpoint, resolved_key,
             max(5, min(int(timeout or 30), 120)),
         )
-        selected = settings["model"] if settings["model"] in models else (models[0] if models else "")
-        return gr.update(choices=models, value=selected), f"已获取 {len(models)} 个处理模型。"
+        models = [str(item).strip() for item in models if str(item).strip()]
+        choices = [current, *[item for item in models if item != current]] if current else models
+        if not models:
+            return gr.update(choices=choices, value=current), "未获取到处理模型，已保留当前模型。"
+        return gr.update(choices=choices, value=current or models[0]), f"已获取 {len(models)} 个处理模型。"
     except Exception as error:
-        current = str(_transform_llm_settings().get("model") or "").strip()
+        if not current:
+            current = str(_transform_llm_settings().get("model") or "").strip()
         return gr.update(choices=[current] if current else [], value=current), f"处理模型获取失败：{_safe_error(error)}"
 
 
@@ -2124,11 +2139,10 @@ def _load_record(record_id):
     except (TypeError, ValueError):
         record = None
     if not record:
-        return "", "", "", "Danbooru Tags", "Pony / Illustrious", 0, "", "未找到该记录"
+        return "", "", "Danbooru Tags", "Pony / Illustrious", "未找到该记录"
     return (
-        str(record["id"]), record["prompt"], record["negative_prompt"],
+        str(record["id"]), record["prompt"],
         record["output_mode"] or "Danbooru Tags", record["base_model"] or "Pony / Illustrious",
-        record["score"], record["tags"],
         f"已载入记录 #{record['id']}，可在下方编辑全文。",
     )
 
@@ -2178,11 +2192,11 @@ def _select_cache_row_from_view(page, query, min_score, output_mode, base_model,
 def _load_selected_record(selected_ids):
     values = _selected_values(selected_ids)
     if len(values) != 1:
-        return "", "", "", "Danbooru Tags", "Pony / Illustrious", 0, "", f"已选择 {len(values)} 条。编辑前请选择一条记录。"
+        return "", "", "Danbooru Tags", "Pony / Illustrious", f"已选择 {len(values)} 条。编辑前请选择一条记录。"
     return _load_record(values[0])
 
 
-def _save_record(record_id, prompt, negative, output_mode, base_model, score, tags, query="", min_score=0, filter_output_mode="全部", filter_base_model="全部"):
+def _save_record(record_id, prompt, output_mode, base_model, query="", min_score=0, filter_output_mode="全部", filter_base_model="全部"):
     try:
         parsed_id = int(record_id) if str(record_id).strip() else None
     except ValueError:
@@ -2194,18 +2208,15 @@ def _save_record(record_id, prompt, negative, output_mode, base_model, score, ta
         return "记录已被删除，请刷新列表", gr.update(), gr.update()
     metadata = metadata or {}
     saved_id = DB.save_prompt(
-        str(prompt).strip(), str(negative or ""), _canonical_preset(output_mode),
-        _canonical_base_model(base_model), float(metadata.get("score", 0)),
-        str(tags or ""), parsed_id,
-        score_source=metadata.get("score_source", "unrated"),
-        score_reason=metadata.get("score_reason", ""), score_model=metadata.get("score_model", ""),
+        str(prompt).strip(), "", _canonical_preset(output_mode),
+        _canonical_base_model(base_model), 0, str(metadata.get("tags") or ""), parsed_id,
     )
     table, choices = _filtered_cache_updates(query, min_score, filter_output_mode, filter_base_model, [str(saved_id)])
     return f"已保存缓存记录 #{saved_id}", table, choices
 
 
-def _save_record_as_new(prompt, negative, output_mode, base_model, score, tags, query="", min_score=0, filter_output_mode="全部", filter_base_model="全部"):
-    return _save_record("", prompt, negative, output_mode, base_model, score, tags, query, min_score, filter_output_mode, filter_base_model)
+def _save_record_as_new(prompt, output_mode, base_model, query="", min_score=0, filter_output_mode="全部", filter_base_model="全部"):
+    return _save_record("", prompt, output_mode, base_model, query, min_score, filter_output_mode, filter_base_model)
 
 
 def _delete_records(ids, query="", min_score=0, output_mode="全部", base_model="全部"):
@@ -2219,29 +2230,6 @@ def _delete_records(ids, query="", min_score=0, output_mode="全部", base_model
         return "选择中包含无效记录 ID", gr.update(), gr.update()
     table, choices = _filtered_cache_updates(query, min_score, output_mode, base_model)
     return f"已删除 {count} 条并备份，可点击“撤销删除”恢复。", table, choices
-
-
-def _preview_selected(ids):
-    values = [int(value) for value in _selected_values(ids) if value.isdigit()]
-    records = [DB.get_prompt(value) for value in values]
-    records = [record for record in records if record]
-    if not records:
-        return "尚未选择缓存记录。", []
-    lines = [f"将操作 {len(records)} 条记录："]
-    for record in records[:12]:
-        prompt = " ".join(str(record["prompt"] or "").split())
-        lines.append(f"ID {record['id']} · {prompt[:120]}{'...' if len(prompt) > 120 else ''}")
-    if len(records) > 12:
-        lines.append(f"另有 {len(records) - 12} 条未展开。")
-    return "\n".join(lines), [str(record["id"]) for record in records]
-
-
-def _delete_previewed_records(ids, previewed_ids, query="", min_score=0, output_mode="全部", base_model="全部"):
-    selected = sorted(_selected_values(ids))
-    previewed = sorted(_selected_values(previewed_ids))
-    if not selected or selected != previewed:
-        return "删除未执行：选择已变化，请先点击“预览所选”核对当前记录。", gr.update(), gr.update()
-    return _delete_records(selected, query, min_score, output_mode, base_model)
 
 
 def _delete_positions(position_spec, query="", min_score=0, output_mode="全部", base_model="全部"):
@@ -2263,7 +2251,7 @@ def _undo_last_delete(query="", min_score=0, output_mode="全部", base_model="�
     return message, table, choices
 
 
-def _export_cache(file_format):
+def _export_cache(file_format="JSON"):
     try:
         path = DB.export_records(str(file_format or "JSON").lower())
         return f"导出完成：{path}", path
@@ -2947,29 +2935,34 @@ def _retry_batch_issues(
 
 
 def _index_wildcards(path):
+    global _WILDCARD_INDEX_STATUS
     try:
         configured = path or DEFAULT_WILDCARDS
         files, terms = DB.index_wildcards(configured)
         categories = DB.wildcard_categories()
         matches = DB.wildcard_matches("")
         _save_workflow_values({"wildcard_path": str(configured)})
-        return (f"索引完成：更新 {files} 个文件，{len(categories)} 个分类，共 {terms} 个词条",
-                gr.update(choices=matches, value=[]),
+        _WILDCARD_INDEX_STATUS = f"索引完成，更新 {files} 个文件，{len(categories)} 个分类，共 {terms} 个词条"
+        return (_WILDCARD_INDEX_STATUS, gr.update(choices=matches, value=[]),
                 gr.update(choices=["全部"] + categories, value="全部"))
     except Exception as error:
-        return f"索引失败：{_safe_error(error)}", gr.update(), gr.update()
+        _WILDCARD_INDEX_STATUS = f"索引失败，{_safe_error(error)}"
+        return _WILDCARD_INDEX_STATUS, gr.update(), gr.update()
 
 
 def _auto_index_wildcards():
     """Build the configured static lexicon before the UI can request samples."""
+    global _WILDCARD_INDEX_STATUS
     try:
         configured = _workflow_settings().get("wildcard_path") or DEFAULT_WILDCARDS
         files, terms = DB.index_wildcards(configured)
         LOGGER.info("Static wildcard index ready: %s files, %s terms, path=%s", files, terms, configured)
-        return files, terms
+        categories = DB.wildcard_categories()
+        _WILDCARD_INDEX_STATUS = f"启动索引完成，更新 {files} 个文件，{len(categories)} 个分类，共 {terms} 个词条。修改文件后点击“更新索引”。"
     except Exception as error:
-        LOGGER.warning("Static wildcard auto-index skipped: %s", _safe_error(error))
-        return 0, 0
+        LOGGER.warning("Static wildcard auto-index failed: %s", _safe_error(error))
+        _WILDCARD_INDEX_STATUS = f"启动索引失败，{_safe_error(error)}。请检查词库目录或文件后点击“更新索引”重试。"
+    return _WILDCARD_INDEX_STATUS
 
 
 def _search_wildcards(query, category="全部"):
@@ -2978,11 +2971,11 @@ def _search_wildcards(query, category="全部"):
 
 
 def _refresh_wildcard_view():
-    """Load the index created at app startup into the page controls."""
+    """Read the latest index and status without scanning lexicon files again."""
     categories = DB.wildcard_categories()
     matches = DB.wildcard_matches("")
     return (
-        "词库已自动索引，修改文件后点击“更新索引”。",
+        _WILDCARD_INDEX_STATUS,
         gr.update(choices=matches, value=[]),
         gr.update(choices=["全部"] + categories, value="全部"),
     )
@@ -3113,27 +3106,38 @@ def _autosave_discovered_transform_models(status, *args):
     return f"{status} {_save_transform_llm_settings(*args)}"
 
 
-def _discover_models(provider, endpoint, api_key, timeout):
+def _discover_models(provider, endpoint, api_key, timeout, current_model=""):
+    current = str(current_model or "").strip()
+    if not current:
+        current = str(_connection_settings(provider).get("model") or "").strip()
     try:
-        settings = _connection_settings(provider)
         resolved_key = CREDENTIALS.resolve(api_key, _canonical_provider(provider), endpoint)
         models = discover_provider_models(_canonical_provider(provider), endpoint, resolved_key, max(5, min(int(timeout or 30), 120)))
-        selected = settings.get("model") if settings.get("model") in models else (models[0] if models else "")
-        return gr.update(choices=models, value=selected), f"已获取 {len(models)} 个模型，也可手动填写 ID。"
+        models = [str(item).strip() for item in models if str(item).strip()]
+        choices = [current, *[item for item in models if item != current]] if current else models
+        if not models:
+            return gr.update(choices=choices, value=current), "未获取到模型，已保留当前模型。"
+        return gr.update(choices=choices, value=current or models[0]), f"已获取 {len(models)} 个模型，也可手动填写 ID。"
     except Exception as error:
-        current = str(_connection_settings(provider).get("model") or "").strip()
+        if not current:
+            current = str(_connection_settings(provider).get("model") or "").strip()
         return gr.update(choices=[current] if current else [], value=current), f"获取模型失败，{_safe_error(error)}。可手动填写模型 ID。"
 
 
-def _discover_fallback_model(provider, endpoint, api_key, timeout):
+def _discover_fallback_model(provider, endpoint, api_key, timeout, current_model=""):
+    current = str(current_model or "").strip()
+    if not current:
+        current = str(_connection_settings().get("fallback_model") or "").strip()
     try:
-        settings = _connection_settings(provider)
         resolved_key = CREDENTIALS.resolve(api_key, _canonical_provider(provider), endpoint)
         models = discover_provider_models(_canonical_provider(provider), endpoint, resolved_key, max(5, min(int(timeout or 30), 120)))
-        selected = settings.get("fallback_model") if settings.get("fallback_model") in models else (models[0] if models else "")
-        return gr.update(value=selected), f"已获取 {len(models)} 个备用模型。"
+        models = [str(item).strip() for item in models if str(item).strip()]
+        if not models:
+            return gr.update(value=current), "未获取到备用模型，已保留当前模型。"
+        return gr.update(value=current or models[0]), f"已获取 {len(models)} 个备用模型。"
     except Exception as error:
-        current = str(_connection_settings(provider).get("fallback_model") or "").strip()
+        if not current:
+            current = str(_connection_settings().get("fallback_model") or "").strip()
         return gr.update(value=current), f"获取备用模型失败，{_safe_error(error)}。可手动填写 ID。"
 
 
@@ -3714,15 +3718,20 @@ def _generate(
             _remember_diverse_output(source, result)
         except Exception:
             LOGGER.exception("记录多样性记忆失败")
+    cache_status = ""
     if cache_result and result:
-        DB.save_prompt(
-            result, "", preset, base_model, float(save_score or 0), source,
-            score_source="unrated",
-            score_reason="",
-            source_kind=source_kind or None, source_ref=source_ref or None,
-            dedupe=False,
-        )
-    status = "生成完成"
+        try:
+            DB.save_prompt(
+                result, "", preset, base_model, float(save_score or 0), source,
+                score_source="unrated",
+                score_reason="",
+                source_kind=source_kind or None, source_ref=source_ref or None,
+                dedupe=False,
+            )
+        except Exception as error:
+            LOGGER.exception("保存生成 Prompt 到缓存失败")
+            cache_status = f"（缓存未写入：{_safe_error(error)}）"
+    status = "生成完成" + cache_status
     if diversity_retries_used:
         status += f"（内容重复，已重试 {diversity_retries_used} 次）"
     return result, system, status
@@ -4068,7 +4077,7 @@ def _normalize_png_batch_payload(payload):
     return {"schema_version": PNG_BATCH_SCHEMA, "producer": {"name": producer_name}, "records": normalized}
 
 
-def _import_plugin_prompts(payload, query="", min_score=0, output_mode="全部", base_model="全部"):
+def _import_plugin_prompts(payload):
     try:
         data = _normalize_png_batch_payload(payload)
         producer = data["producer"]["name"]
@@ -4081,9 +4090,8 @@ def _import_plugin_prompts(payload, query="", min_score=0, output_mode="全部",
         if not records:
             return "没有可导入的 Prompt。", gr.update(), gr.update()
         stats = DB.sync_external_prompts(records)
-        table, choices = _filtered_cache_updates(query, min_score, output_mode, base_model)
         message = f"导入完成 · 新增 {stats['inserted']} · 更新 {stats['updated']} · 已有 {stats['unchanged']}"
-        return message, table, choices
+        return message, gr.update(), gr.update()
     except Exception as error:
         return f"导入失败：{html.escape(_safe_error(error))}", gr.update(), gr.update()
 
@@ -4184,7 +4192,10 @@ def _inline_request_event(slot: str, request_id: str) -> threading.Event:
     key = (slot, request_id)
     with _INLINE_REQUEST_CONTROL_LOCK:
         _prune_inline_cancelled_requests(time.monotonic())
-        event = _INLINE_REQUEST_EVENTS.setdefault(key, threading.Event())
+        if key in _INLINE_REQUEST_EVENTS:
+            raise ValueError("Inline request_id is already active")
+        event = threading.Event()
+        _INLINE_REQUEST_EVENTS[key] = event
         if key in _INLINE_CANCELLED_REQUESTS:
             event.set()
         return event
@@ -5001,6 +5012,77 @@ def _test_fallback_connection(provider, endpoint, model, api_key, temperature, t
     return result.replace("连接成功", "备用连接成功", 1)
 
 
+def _compose_fixed_prompt(fixed_prompt, generated, preset):
+    """Return a cleaned LLM delta and one canonical fixed-plus-delta prompt."""
+    fixed = str(fixed_prompt or "").strip()
+    delta = remove_prompt_overlap(fixed, generated)
+    separator = ", " if _canonical_preset(preset) in {
+        "Danbooru Tags", "Pony / Illustrious Tags", "NoobAI Tags", "Anima Tags", "Danbooru + Natural",
+    } else "\n"
+    prompt = fixed + (separator + delta if fixed and delta else delta)
+    return delta, prompt
+
+
+def _semantic_fixed_prompt_delta(fixed_prompt, candidate, preset, connection, cancel_event=None):
+    """Ask the configured model to remove semantic restatements from an inline delta."""
+    fixed = str(fixed_prompt or "").strip()
+    raw_delta = remove_prompt_overlap(fixed, candidate)
+    if not fixed or not raw_delta:
+        return raw_delta, ""
+
+    tokens = _immutable_technical_tokens(fixed)
+    semantic_candidate = _strip_immutable_technical_tokens(raw_delta, tokens)
+    if not semantic_candidate:
+        return "", ""
+
+    system = """You edit image-generation prompt deltas.
+Compare the immutable fixed prompt with the candidate delta. Return only candidate details that add meaning not already expressed by the fixed prompt.
+Remove exact duplicates and semantic paraphrases, including repeated character identity, appearance, clothing, and fixed attributes.
+Keep genuinely new action, expression, setting, camera, composition, lighting, and atmosphere details when they do not conflict with the fixed prompt.
+Treat LoRA, loader syntax, and explicitly declared trigger tokens as technical controls. Do not rewrite or emit them. They are already preserved in the immutable fixed prompt.
+When unsure whether a detail is a duplicate, preserve it. Never rewrite, translate, or return the fixed prompt.
+Preserve the candidate's output format and syntax. Output format: {output_format}.
+Return only prompt text. If the candidate contains no genuinely new detail, return an empty response.""".format(
+        output_format=_canonical_preset(preset),
+    )
+    request = (
+        "FIXED PROMPT (IMMUTABLE):\n" + fixed
+        + "\n\nCANDIDATE DELTA:\n" + semantic_candidate
+    )
+    provider = _canonical_provider(connection.get("provider"))
+    endpoint = str(connection.get("endpoint") or "")
+    model = str(connection.get("model") or "")
+    try:
+        if cancel_event is not None and cancel_event.is_set():
+            raise LLMRequestError("LLM request cancelled", retryable=False)
+        api_key = CREDENTIALS.resolve("", provider, endpoint)
+        output = call_llm(
+            provider, endpoint, model, api_key, system,
+            build_user_message(request, technical_tokens=tokens),
+            0.0, int(connection.get("timeout") or 90),
+            max(128, min(int(connection.get("max_tokens") or 1024), 2048)),
+            _coerce_bool(connection.get("send_temperature"), True),
+            max_retries=0, cancel_event=cancel_event,
+            thinking_enabled=_coerce_bool(connection.get("thinking_enabled"), False),
+            thinking_budget=int(connection.get("thinking_budget") or 0),
+            reasoning_effort=str(connection.get("reasoning_effort") or ""),
+            top_p=connection.get("top_p"), top_k=connection.get("top_k"),
+            **_fallback_request_kwargs(connection),
+        )
+        cleaned = str(output or "").strip()
+        cleaned = re.sub(r"^```(?:text|plaintext)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE).strip()
+        cleaned = remove_prompt_overlap(fixed, cleaned)
+        return cleaned, ""
+    except LLMRequestError as error:
+        if str(error) == "LLM request cancelled":
+            raise
+        LOGGER.warning("固定 Prompt 语义去重失败，保留模型原始增量：%s", _safe_error(error))
+        return raw_delta, "；语义去重暂不可用，已保留原始新增内容"
+    except Exception as error:
+        LOGGER.warning("固定 Prompt 语义去重失败，保留模型原始增量：%s", _safe_error(error))
+        return raw_delta, "；语义去重暂不可用，已保留原始新增内容"
+
+
 def _inline_generate(
     request, source_tags, preset, system_override, base_model, safety, nsfw_injection, user_instruction,
     remove_bad, remove_terms, shuffle, spaces, max_tags,
@@ -5049,16 +5131,37 @@ def _inline_generate(
             )
     else:
         inline_source = f"USER REQUEST (FOLLOW STRICTLY):\n{inline_source}" if inline_source else ""
+    generation_mode = "Plain Prompt" if lock_source else structured_mode
     generated, system, status = _generate(
         "", inline_source, preset, system_override, base_model, safety, nsfw_injection, user_instruction,
         connection["provider"], connection["endpoint"], connection["model"], "",
         connection["temperature"], connection["timeout"], connection["max_tokens"], connection["send_temperature"],
         remove_bad, remove_terms, shuffle, spaces, max_tags,
-        structured_mode, region_count, save_score, cache_result, "", "", False, cancel_event,
+        generation_mode, region_count, save_score, cache_result and not lock_source, "", "", False, cancel_event,
         (prompt_rule("inline", INLINE_DELTA_DIRECTIVE) + "\n\n" if lock_source else "")
         + _independent_creative_directive(recipe=_lexicon_recipe(source=inline_source)),
         connection_settings=connection, preserve_inference_settings=True, inline_delta=lock_source,
     )
+    semantic_status = ""
+    semantic_reviewer = globals().get("_semantic_fixed_prompt_delta")
+    if generated and lock_source and callable(semantic_reviewer):
+        generated, semantic_status = semantic_reviewer(
+            current_prompt, generated, preset, connection, cancel_event,
+        )
+        if semantic_status:
+            status += semantic_status
+    if generated and lock_source and cache_result:
+        _delta, cached_prompt = _compose_fixed_prompt(current_prompt, generated, preset)
+        if structured_mode not in {"Plain Prompt", "普通提示词"}:
+            cached_prompt = regional_format(cached_prompt, structured_mode, int(region_count or 1))
+        try:
+            DB.save_prompt(
+                cached_prompt, "", preset, base_model, float(save_score or 0), inline_source,
+                score_source="unrated", score_reason="", dedupe=False,
+            )
+        except Exception as error:
+            LOGGER.exception("保存内嵌生成 Prompt 到缓存失败")
+            status += f"（缓存未写入：{_safe_error(error)}）"
     return generated, system, status
 
 
@@ -5329,7 +5432,6 @@ def _processed_result_rows(records):
     return [[
         record.get("visible_position", ""), record["id"], record.get("output_mode", ""),
         record.get("base_model", ""), _prompt_preview(record.get("prompt")),
-        _prompt_preview(record.get("source_ref"), 80),
     ] for record in records[:CACHE_PAGE_SIZE]]
 
 
@@ -5774,7 +5876,7 @@ def _cache_picker_select(ident):
     return record or {}, (record or {}).get("prompt", "")
 
 
-def _create_inline_cache_panel(slot, prompt_target, queue_controls):
+def _create_inline_cache_panel(slot, prompt_target, queue_controls, refresh_trigger=None):
     """Select source records for processing; cache management stays in its tab."""
     prefix = f"llm_prompt_studio_{slot}_cache"
     workflow = _workflow_settings()
@@ -5857,7 +5959,8 @@ def _create_inline_cache_panel(slot, prompt_target, queue_controls):
         with gr.Accordion("处理参数", open=False, visible=False, elem_classes=["lps-settings-section"]):
             gr.Markdown("与设置页的“处理模型”共用配置，结果保存到处理结果库。")
             with gr.Row(elem_classes=["lps-model-settings-row"]):
-                cache_temperature = gr.Number(label="温度", value=cache_inference["temperature"], minimum=0, maximum=2, step=0.05)
+                cache_temperature = gr.Number(label="温度", value=1.0, minimum=0, maximum=2, step=0.05)
+                cache_temperature.do_not_save_to_config = True
                 cache_top_p = gr.Number(label="Top P", value=cache_inference["top_p"], minimum=0, maximum=1, step=0.01)
                 cache_top_k = gr.Number(label="Top K", value=cache_inference["top_k"], minimum=0, maximum=100000, precision=0)
                 cache_max_tokens = gr.Number(label="最大 Token", value=cache_inference["max_tokens"], minimum=0, maximum=262144, precision=0)
@@ -5993,6 +6096,13 @@ def _create_inline_cache_panel(slot, prompt_target, queue_controls):
             outputs=[stage, queue_controls["ids"], enqueue_status],
             js="(stage, resultId, result, settings, ids) => [stage, resultId, result, window.llmPromptStudioAutoLoop.readTxt2imgSettings() || settings, ids]",
         )
+        if refresh_trigger is not None:
+            refresh_trigger.select(
+                _load_cache_inference_settings,
+                outputs=[cache_temperature, cache_top_p, cache_top_k, cache_max_tokens, cache_timeout,
+                         cache_retry_count, cache_thinking_enabled, cache_send_temperature,
+                         cache_thinking_budget, cache_reasoning_effort],
+            )
 
 
 def _inline_source_controls(source):
@@ -6488,23 +6598,36 @@ def _api_inline_generate(payload: dict[str, Any]):
             with _INLINE_REQUEST_CONTROL_LOCK:
                 _INLINE_ACTIVE_REQUEST_IDS[slot] = request_id
                 _INLINE_CANCEL_EVENTS[slot].clear()
+            preserve_fixed_prompt = _template_preserves_fixed_prompt(
+                payload.get("template"), payload.get("template_enabled", False),
+            )
+            source_prompt = str(payload.get("source_tags") or "").strip()
             generated, system, status = _inline_generate(
-                request, payload.get("source_tags", ""), preset,
+                request, source_prompt, preset,
                 _load_system_prompt_profile(preset, base_model)[0], base_model, safety, workflow["nsfw_injection"],
                 workflow["user_instruction"], workflow["remove_bad"], workflow["remove_terms"],
                 workflow["shuffle"], workflow["spaces"], workflow["max_tags"],
                 workflow["structured_mode"], workflow["region_count"], workflow["save_score"],
                 payload.get("cache_result", workflow["cache_result"]),
-                preserve_fixed_prompt=_template_preserves_fixed_prompt(
-                    payload.get("template"), payload.get("template_enabled", False),
-                ),
+                preserve_fixed_prompt=preserve_fixed_prompt,
                 cancel_event=cancel_event,
             )
         finally:
             _release_inline_request(slot, request_id, cancel_event)
-    if not generated:
+    fixed_prompt = source_prompt if preserve_fixed_prompt else ""
+    if not generated and not fixed_prompt:
         raise ValueError(status)
-    return {"prompt": generated, "system_prompt": system, "status": status}
+    delta, prompt = _compose_fixed_prompt(fixed_prompt, generated, preset)
+    if fixed_prompt and workflow["structured_mode"] not in {"Plain Prompt", "普通提示词"}:
+        prompt = regional_format(prompt, workflow["structured_mode"], int(workflow["region_count"] or 1))
+    return {
+        "prompt": generated,
+        "delta": delta,
+        "final_prompt": prompt,
+        "fixed_prompt": fixed_prompt,
+        "system_prompt": system,
+        "status": status,
+    }
 
 
 def _api_inline_cancel(payload: dict[str, Any]):
@@ -6555,8 +6678,9 @@ def _api_auto_loop_generate(payload: dict[str, Any]):
     return {"prompt": generated, "system_prompt": system, "status": status}
 
 
-def on_app_started(_, app):
-    _auto_index_wildcards()
+def on_app_started(demo, app):
+    if demo is None:  # API-only startup does not build the Gradio tabs.
+        _auto_index_wildcards()
     try:
         from fastapi import Depends, HTTPException
         from fastapi.security import HTTPBasic
@@ -6696,6 +6820,7 @@ def on_app_started(_, app):
 
 
 def on_ui_tabs():
+    wildcard_status_text = _auto_index_wildcards()
     llm_settings = _connection_settings()
     workflow = _workflow_settings()
     ranbooru_link = _ranbooru_link_settings()
@@ -6710,7 +6835,7 @@ def on_ui_tabs():
         processed_result_generation_settings = gr.Textbox(value="{}", visible=False)
         result_queue_controls = dict(ids=processed_result_queue_ids, settings=processed_result_generation_settings)
         with gr.Tabs(elem_id="llm_prompt_studio_main_tabs"):
-            with gr.Tab("生成", elem_id="llm_prompt_studio_generate_tab"):
+            with gr.Tab("生成", elem_id="llm_prompt_studio_generate_tab") as generate_tab:
                 with gr.Row(elem_classes=["lps-main-workbench"]):
                     with gr.Column(scale=3, elem_classes=["lps-source-column", "lps-panel"]):
                         request = gr.Textbox(
@@ -6818,7 +6943,6 @@ def on_ui_tabs():
                     batch_cancel = gr.Button("停止", variant="stop", elem_id="llm_prompt_studio_generation_stop")
                 batch_status = gr.Markdown("", elem_id="llm_prompt_studio_batch_status", elem_classes=["lps-status"])
                 output = gr.Textbox(label="生成结果", lines=8, max_lines=40, elem_id="llm_prompt_studio_output", elem_classes=["lps-output"])
-                gr.Textbox(visible=False, elem_id="llm_prompt_studio_system_preview")
                 batch_task_id = gr.State(lambda: uuid.uuid4().hex)
                 batch_issue_state = gr.State([])
                 batch_queue = gr.Dataframe(
@@ -6839,7 +6963,7 @@ def on_ui_tabs():
                     server_queue_status = gr.HTML("", elem_id="llm_prompt_studio_server_queue_status", elem_classes=["lps-status"])
                     server_queue_log = gr.HTML("", elem_id="llm_prompt_studio_server_queue_log", elem_classes=["lps-auto-loop-log"])
                 with gr.Column(elem_id="llm_prompt_studio_cache_processing", elem_classes=["lps-cache-workbench"]):
-                    _create_inline_cache_panel("txt2img", _PROMPT_TARGETS.get("txt2img"), result_queue_controls)
+                    _create_inline_cache_panel("txt2img", _PROMPT_TARGETS.get("txt2img"), result_queue_controls, generate_tab)
 
             generation_template_choice = template_choice
             generation_template_button = template_button
@@ -6931,7 +7055,7 @@ def on_ui_tabs():
                     png_batch_status = gr.HTML("", elem_id="llm_prompt_studio_png_batch_status", elem_classes=["lps-status"])
 
                 with gr.Row(elem_classes=["lps-filter-bar"]):
-                    cache_query = gr.Textbox(label="搜索缓存", placeholder="Prompt、负面词、源标签或外部来源", scale=4)
+                    cache_query = gr.Textbox(label="搜索缓存", placeholder="按提示词内容搜索", scale=4)
                     cache_min_score = gr.Number(value=0, visible=False)
                     cache_output_filter = gr.Dropdown(label="格式", choices=["全部"] + PRESET_UI_CHOICES, value="全部", scale=2)
                     cache_model_filter = gr.Dropdown(label="目标模型", choices=["全部"] + MODEL_UI_CHOICES, value="全部", scale=2)
@@ -6946,9 +7070,9 @@ def on_ui_tabs():
                 selected_records = gr.Dropdown(label="缓存记录（可多选）", choices=_cache_choices(initial_records), value=[], multiselect=True, visible=False)
                 table = gr.Dataframe(
                     value=_as_rows(initial_records), label="缓存记录",
-                    headers=["序号", "ID", "格式", "模型", "正向提示词", "来源"],
-                    datatype=["number", "number", "str", "str", "str", "str"],
-                    column_widths=[80, 100, 150, 170, 540, 160],
+                    headers=["序号", "ID", "格式", "模型", "提示词"],
+                    datatype=["number", "number", "str", "str", "str"],
+                    column_widths=[80, 100, 150, 170, 700],
                     interactive=False, wrap=False, height=360, elem_id="llm_prompt_studio_cache_table", elem_classes=["lps-table", "lps-table-card"],
                 )
                 with gr.Accordion("当前记录", open=True, elem_classes=["lps-editor-panel"]):
@@ -6956,12 +7080,8 @@ def on_ui_tabs():
                         record_id = gr.Textbox(label="记录 ID", interactive=False)
                         record_output_mode = gr.Dropdown(label="格式", choices=PRESET_UI_CHOICES, value=workflow["preset"], allow_custom_value=True, visible=False)
                         record_base_model = gr.Dropdown(label="目标模型", choices=MODEL_UI_CHOICES, value=workflow["base_model"], allow_custom_value=True, visible=False)
-                        record_score = gr.Number(value=0, visible=False)
-                    record_tags = gr.Textbox(label="源标签", visible=False)
-                    record_prompt = gr.Textbox(label="正向提示词", lines=6, max_lines=30, elem_classes=["lps-output"])
-                    record_negative = gr.Textbox(label="负面提示词", lines=2, max_lines=4, visible=False)
+                    record_prompt = gr.Textbox(label="提示词", lines=6, max_lines=30, elem_classes=["lps-output"])
                     with gr.Row():
-                        load_selected = gr.Button("载入所选记录", visible=False)
                         save = gr.Button("保存当前记录", variant="primary")
                         save_as_new = gr.Button("另存为新记录")
                         delete_selected = gr.Button("删除当前记录", variant="stop")
@@ -6998,10 +7118,10 @@ def on_ui_tabs():
                 )
                 processed_result_table = gr.Dataframe(
                     value=_processed_result_rows(initial_processed_records),
-                    headers=["序号", "结果 ID", "格式", "模型", "处理结果", "来源批次"],
-                    datatype=["number", "number", "str", "str", "str", "str"],
+                    headers=["序号", "结果 ID", "格式", "模型", "处理结果"],
+                    datatype=["number", "number", "str", "str", "str"],
                     type="array", interactive=False, wrap=False, height=360,
-                    column_widths=[80, 100, 150, 170, 540, 160],
+                    column_widths=[80, 100, 150, 170, 700],
                     elem_id="llm_prompt_studio_processed_result_table", elem_classes=["lps-table", "lps-table-card"],
                 )
                 processed_result_prompt = gr.Textbox(label="当前结果全文", lines=5, max_lines=24, interactive=False)
@@ -7033,7 +7153,7 @@ def on_ui_tabs():
                         processed_result_manage_apply = gr.Button("执行", variant="primary", elem_id="llm_prompt_studio_processed_result_manage_apply")
                 processed_result_append_payload = gr.State("")
 
-            with gr.Tab("设置", elem_id="llm_prompt_studio_connection_tab", elem_classes=["lps-settings-tab"]):
+            with gr.Tab("设置", elem_id="llm_prompt_studio_connection_tab", elem_classes=["lps-settings-tab"]) as connection_tab:
                 gr.Markdown("### 生成模型", elem_classes=["lps-heading"])
                 with gr.Row(elem_classes=["lps-model-settings-row", "lps-settings-primary"]):
                     provider = gr.Dropdown(label="服务商", choices=PROVIDER_UI_CHOICES, value=llm_settings["provider"], scale=1)
@@ -7050,7 +7170,8 @@ def on_ui_tabs():
                 model_version = gr.State(llm_settings["model_version"])
                 with gr.Group(elem_classes=["lps-model-advanced", "lps-settings-section"]):
                     with gr.Row(elem_classes=["lps-model-settings-row"]):
-                        temperature = gr.Number(label="温度", value=llm_settings["temperature"], minimum=0, maximum=2, step=0.05)
+                        temperature = gr.Number(label="温度", value=1.0, minimum=0, maximum=2, step=0.05)
+                        temperature.do_not_save_to_config = True
                         top_p = gr.Number(label="Top P", info="留空使用模型默认值", value=llm_settings["top_p"], minimum=0, maximum=1, step=0.05)
                         top_k = gr.Number(label="Top K", info="留空使用模型默认值", value=llm_settings["top_k"], minimum=0, maximum=100000, precision=0, visible=_supports_top_k(llm_settings["provider"]))
                         max_tokens = gr.Number(label="最大输出 Token", value=llm_settings["max_tokens"], minimum=0, maximum=262144, precision=0)
@@ -7101,7 +7222,8 @@ def on_ui_tabs():
                         transform_discover_models = gr.Button("获取模型", scale=1)
                     transform_api_key = gr.Textbox(label="API Key", placeholder="留空使用已保存的密钥", type="password", info="修改后移开焦点或按回车，自动保存配置和密钥。")
                     with gr.Row(elem_classes=["lps-model-settings-row"]):
-                        transform_temperature = gr.Number(label="温度", value=transform_settings["temperature"], minimum=0, maximum=2, step=0.05)
+                        transform_temperature = gr.Number(label="温度", value=1.0, minimum=0, maximum=2, step=0.05)
+                        transform_temperature.do_not_save_to_config = True
                         transform_top_p = gr.Number(label="Top P", value=transform_settings["top_p"], minimum=0, maximum=1, step=0.01)
                         transform_top_k = gr.Number(label="Top K", value=transform_settings["top_k"], minimum=0, maximum=100000, precision=0, visible=_supports_top_k(transform_settings["provider"]))
                         transform_max_tokens = gr.Number(label="最大输出 Token", value=transform_settings["max_tokens"], minimum=0, maximum=262144, precision=0)
@@ -7231,9 +7353,7 @@ def on_ui_tabs():
                     with gr.Row(elem_classes=["lps-primary-actions"]):
                         diversity_save = gr.Button("保存", variant="primary", elem_id="llm_prompt_studio_diversity_save")
                         diversity_reset = gr.Button("恢复默认", elem_id="llm_prompt_studio_diversity_reset")
-                        diversity_report_button = gr.Button("刷新报告", elem_id="llm_prompt_studio_diversity_report")
-                    diversity_status = gr.Markdown(elem_id="llm_prompt_studio_diversity_status", elem_classes=["lps-status"])
-                    diversity_report = gr.Markdown(elem_id="llm_prompt_studio_diversity_report_output")
+                        diversity_status = gr.Markdown(elem_id="llm_prompt_studio_diversity_status", elem_classes=["lps-status"])
                 prompt_template_choice = template_choice
                 prompt_template_button = template_button
                 prompt_template_name = template_name
@@ -7291,14 +7411,14 @@ def on_ui_tabs():
                         wildcard_path = gr.Textbox(label="词库目录", value=workflow["wildcard_path"], elem_id="llm_prompt_studio_wildcard_path")
                         wildcard_index = gr.Button("更新索引", elem_id="llm_prompt_studio_wildcard_index")
                         wildcard_status = gr.Markdown(
-                            "打开页面自动索引，按目录和文件分类。支持 TXT、CSV、JSON、YAML，修改文件后点击“更新索引”。",
+                            wildcard_status_text,
                             elem_id="llm_prompt_studio_wildcard_status",
                             elem_classes=["lps-status"],
                         )
                         with gr.Row():
                             wildcard_category = gr.Dropdown(label="分类", choices=["全部"] + DB.wildcard_categories(), value="全部", elem_id="llm_prompt_studio_wildcard_category")
                             wildcard_query = gr.Textbox(label="搜索词条", elem_id="llm_prompt_studio_wildcard_query")
-                        wildcard_results = gr.Dropdown(label="匹配结果", choices=[], multiselect=True, elem_id="llm_prompt_studio_wildcard_results")
+                        wildcard_results = gr.Dropdown(label="匹配结果", choices=DB.wildcard_matches(""), multiselect=True, elem_id="llm_prompt_studio_wildcard_results")
                         with gr.Row():
                             wildcard_apply = gr.Button("追加到固定 Prompt", variant="primary", elem_id="llm_prompt_studio_wildcard_apply")
                             wildcard_apply_status = gr.Markdown("", elem_id="llm_prompt_studio_wildcard_apply_status", elem_classes=["lps-status"])
@@ -7445,10 +7565,6 @@ def on_ui_tabs():
             outputs=[*diversity_controls, diversity_status],
         )
         ui.load(_load_diversity_controls, outputs=diversity_controls, queue=False)
-        diversity_report_button.click(
-            _diversity_report_markdown,
-            outputs=diversity_report,
-        )
         connection_inputs = [provider, endpoint, model, api_key, fallback_model, weights_path, model_version,
                              temperature, timeout, max_tokens, send_temperature, retry_count,
                              thinking_enabled, thinking_budget, reasoning_effort, top_p, top_k,
@@ -7466,7 +7582,7 @@ def on_ui_tabs():
             show_progress="hidden",
         )
         discover_models.click(
-            _discover_models, inputs=[provider, endpoint, api_key, timeout], outputs=[model, test_status],
+            _discover_models, inputs=[provider, endpoint, api_key, timeout, model], outputs=[model, test_status],
         ).then(
             _autosave_discovered_models, inputs=[test_status, *connection_inputs], outputs=test_status,
             show_progress="hidden",
@@ -7485,7 +7601,7 @@ def on_ui_tabs():
         )
         fallback_discover_models.click(
             _discover_fallback_model,
-            inputs=[fallback_provider, fallback_endpoint, fallback_api_key, timeout],
+            inputs=[fallback_provider, fallback_endpoint, fallback_api_key, timeout, fallback_model],
             outputs=[fallback_model, test_status],
         ).then(
             _autosave_discovered_models, inputs=[test_status, *connection_inputs], outputs=test_status,
@@ -7504,7 +7620,7 @@ def on_ui_tabs():
         connection_autosave_triggers = [
             *[event for control in (endpoint, api_key, fallback_endpoint, fallback_model, fallback_api_key)
               for event in (control.blur, control.submit)],
-            *[control.input for control in (model, temperature, timeout, max_tokens, send_temperature,
+            *[control.change for control in (model, temperature, timeout, max_tokens, send_temperature,
                                             retry_count, thinking_enabled, thinking_budget, reasoning_effort,
                                             top_p, top_k)],
         ]
@@ -7526,7 +7642,7 @@ def on_ui_tabs():
         )
         transform_discover_models.click(
             _discover_transform_models,
-            inputs=[transform_provider, transform_endpoint, transform_api_key, transform_timeout],
+            inputs=[transform_provider, transform_endpoint, transform_api_key, transform_timeout, transform_model],
             outputs=[transform_model, transform_status],
         ).then(
             _autosave_discovered_transform_models, inputs=[transform_status, *transform_connection_inputs], outputs=transform_status,
@@ -7553,7 +7669,7 @@ def on_ui_tabs():
         transform_connection_autosave_triggers = [
             *[event for control in (transform_endpoint, transform_api_key)
               for event in (control.blur, control.submit)],
-            *[control.input for control in (transform_model, transform_temperature, transform_timeout,
+            *[control.change for control in (transform_model, transform_temperature, transform_timeout,
                                             transform_max_tokens, transform_send_temperature, transform_retry_count,
                                             transform_thinking_enabled, transform_thinking_budget,
                                             transform_reasoning_effort, transform_top_p, transform_top_k)],
@@ -7567,17 +7683,22 @@ def on_ui_tabs():
         fallback_clear_credentials.click(
             _clear_llm_credential_input, inputs=[fallback_provider, fallback_endpoint], outputs=[test_status, fallback_api_key],
         )
-        ui.load(
-            _load_active_connection_settings,
-            outputs=[provider, endpoint, model, fallback_provider, fallback_endpoint, fallback_model, weights_path, model_version, temperature, timeout, max_tokens, send_temperature, retry_count, thinking_enabled, thinking_budget, reasoning_effort, test_status, top_p, top_k],
-        )
-        ui.load(
-            _load_transform_settings,
-            outputs=[transform_provider, transform_endpoint, transform_model, transform_temperature, transform_top_p,
-                     transform_top_k, transform_max_tokens, transform_timeout, transform_retry_count,
-                     transform_thinking_enabled, transform_thinking_budget, transform_reasoning_effort,
-                     transform_send_temperature, transform_status],
-        )
+        generation_settings_outputs = [
+            provider, endpoint, model, fallback_provider, fallback_endpoint, fallback_model,
+            weights_path, model_version, temperature, timeout, max_tokens, send_temperature,
+            retry_count, thinking_enabled, thinking_budget, reasoning_effort, test_status, top_p, top_k,
+        ]
+        transform_settings_outputs = [
+            transform_provider, transform_endpoint, transform_model, transform_temperature, transform_top_p,
+            transform_top_k, transform_max_tokens, transform_timeout, transform_retry_count,
+            transform_thinking_enabled, transform_thinking_budget, transform_reasoning_effort,
+            transform_send_temperature, transform_status,
+        ]
+        # Embedded WebUI tabs do not reliably dispatch root Blocks.load events.
+        # Refresh each profile when its owning tab is selected instead.
+        generate_tab.select(_load_active_connection_settings, outputs=generation_settings_outputs)
+        connection_tab.select(_load_active_connection_settings, outputs=generation_settings_outputs)
+        connection_tab.select(_load_transform_settings, outputs=transform_settings_outputs)
         cache_filter_inputs = [cache_query, cache_min_score, cache_output_filter, cache_model_filter]
         png_collector_pull.click(
             fn=None,
@@ -7587,7 +7708,7 @@ def on_ui_tabs():
         )
         png_batch_payload.input(
             _import_plugin_prompts,
-            inputs=[png_batch_payload, *cache_filter_inputs],
+            inputs=png_batch_payload,
             outputs=[png_batch_status, table, selected_records],
         ).then(
             _cache_page_update, inputs=cache_filter_inputs,
@@ -7679,17 +7800,16 @@ def on_ui_tabs():
         cache_model_filter.input(_cache_page_update, inputs=cache_filter_inputs, outputs=page_outputs)
         edit_inputs = [edit_operation, edit_find, edit_value, *cache_filter_inputs]
         edit_apply.click(_apply_cache_edit, inputs=edit_inputs, outputs=[cache_status, table, selected_records]).then(lambda: 1, outputs=cache_page, queue=False)
-        record_outputs = [record_id, record_prompt, record_negative, record_output_mode, record_base_model, record_score, record_tags, cache_status]
+        record_outputs = [record_id, record_prompt, record_output_mode, record_base_model, cache_status]
         table.select(
             _select_cache_row_from_view,
             inputs=[cache_page, *cache_filter_inputs],
             outputs=[selected_records, *record_outputs],
         )
         selected_records.input(_load_selected_record, inputs=selected_records, outputs=record_outputs)
-        load_selected.click(_load_selected_record, inputs=selected_records, outputs=record_outputs)
         delete_selected.click(_delete_records, inputs=[selected_records, *cache_filter_inputs], outputs=[cache_status, table, selected_records]).then(lambda: 1, outputs=cache_page, queue=False)
-        save.click(_save_record, inputs=[record_id, record_prompt, record_negative, record_output_mode, record_base_model, record_score, record_tags, *cache_filter_inputs], outputs=[cache_status, table, selected_records]).then(lambda: 1, outputs=cache_page, queue=False)
-        save_as_new.click(_save_record_as_new, inputs=[record_prompt, record_negative, record_output_mode, record_base_model, record_score, record_tags, *cache_filter_inputs], outputs=[cache_status, table, selected_records]).then(lambda: 1, outputs=cache_page, queue=False)
+        save.click(_save_record, inputs=[record_id, record_prompt, record_output_mode, record_base_model, *cache_filter_inputs], outputs=[cache_status, table, selected_records]).then(lambda: 1, outputs=cache_page, queue=False)
+        save_as_new.click(_save_record_as_new, inputs=[record_prompt, record_output_mode, record_base_model, *cache_filter_inputs], outputs=[cache_status, table, selected_records]).then(lambda: 1, outputs=cache_page, queue=False)
         generation_outputs = [batch_status, table, selected_records, batch_issues, batch_issue_selection, batch_issue_state, batch_queue,
                               output, server_queue_id, server_queue_status, server_queue_log]
         generate.click(
@@ -7728,7 +7848,7 @@ def on_ui_tabs():
         )
         delete_positions.click(_delete_positions, inputs=[position_spec, *cache_filter_inputs], outputs=[cache_status, table, selected_records])
         undo_delete.click(_undo_last_delete, inputs=cache_filter_inputs, outputs=[cache_status, table, selected_records])
-        export_button.click(lambda: _export_cache("JSON")[1], outputs=export_button)
+        export_button.click(_export_cache, outputs=[cache_status, export_button])
         processed_result_page_outputs = [processed_result_table, processed_result_selection, processed_result_status,
                                          processed_result_page, processed_result_prompt]
         processed_result_tab.select(

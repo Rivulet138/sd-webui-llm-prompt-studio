@@ -5,6 +5,7 @@ import json
 import logging
 from pathlib import Path
 import re
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -38,7 +39,9 @@ def ui_functions(*names, constants=(), **context):
     selected = []
     requested_names = set(names)
     if "_api_inline_generate" in requested_names:
-        requested_names.add("_template_preserves_fixed_prompt")
+        requested_names.update({"_template_preserves_fixed_prompt", "_compose_fixed_prompt"})
+    if "_inline_generate" in requested_names:
+        requested_names.add("_compose_fixed_prompt")
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in requested_names:
             selected.append(node)
@@ -300,6 +303,61 @@ class InputBoundaryTests(unittest.TestCase):
         config = db.enqueue_server_queue.call_args.args[1][0]["config"]
         self.assertIs(config["direct_prompt"], False)
         self.assertIs(config["cache_result"], False)
+
+    def test_nested_queue_target_cannot_override_validated_target(self):
+        workflow = dict(preset="Danbooru Tags", base_model="Auto", safety="SFW", system_override="", nsfw_injection="", user_instruction="",
+                        remove_bad=True, remove_terms="", shuffle=False, spaces=False, max_tags=0, structured_mode="Plain Prompt", region_count=1, save_score=0)
+        connection = dict(temperature=1, timeout=90, max_tokens=8096, send_temperature=True, provider="OpenAI Compatible", endpoint="", model="")
+        db = Mock()
+        db.enqueue_server_queue.return_value = 1
+        api = ui_functions("_coerce_bool", "_enqueue_server_queue", DB=db,
+            _workflow_settings=lambda: workflow, _connection_settings=lambda: connection,
+            uuid=SimpleNamespace(uuid4=lambda: SimpleNamespace(hex="batch")),
+            _ensure_server_queue_worker=Mock(), _SERVER_QUEUE_WAKE=threading.Event(), _server_queue_snapshot=lambda b: {})
+
+        api._enqueue_server_queue({"requests": ["prompt"], "target": "none", "config": {"target": "txt2img"}})
+        stored = db.enqueue_server_queue.call_args.args[1][0]
+        self.assertEqual(stored["target"], "none")
+        self.assertEqual(stored["config"]["target"], "none")
+
+    def test_duplicate_inline_request_id_is_rejected_while_active(self):
+        events = {}
+        api = ui_functions("_inline_request_event",
+            _INLINE_REQUEST_EVENTS=events, _INLINE_CANCELLED_REQUESTS={},
+            _INLINE_REQUEST_CONTROL_LOCK=threading.Lock(),
+            _prune_inline_cancelled_requests=lambda _now: None)
+        first = api._inline_request_event("txt2img", "same-request")
+        with self.assertRaisesRegex(ValueError, "already active"):
+            api._inline_request_event("txt2img", "same-request")
+        self.assertIs(events[("txt2img", "same-request")], first)
+
+    def test_generated_prompt_survives_cache_write_failure(self):
+        db = Mock()
+        db.save_prompt.side_effect = sqlite3.OperationalError("database is locked")
+        api = ui_functions(
+            "_generate", DB=db,
+            _canonical_provider=lambda value: value,
+            _resolve_preset_model=lambda preset, model: (preset, model),
+            _canonical_output_mode=lambda value: value,
+            _BATCH_CONTEXT=SimpleNamespace(history=[]),
+            build_operation_instruction=lambda *_args: "operation",
+            build_system_prompt=lambda *_args, **_kwargs: "system",
+            _connection_settings=lambda *_args: {},
+            _diversity_settings=lambda: {"retry_limit": 0, "similarity_threshold": 0.82},
+            _run_llm_generation=lambda *_args, **_kwargs: ("usable prompt", "system", 0),
+            _remember_diverse_output=Mock(),
+            _safe_error=str, LLMRequestError=RuntimeError,
+        )
+        result, _system, status = api._generate(
+            request="a cat", source_tags="", preset="Danbooru Tags", system_override="",
+            base_model="Auto", safety="SFW", nsfw_injection="", user_instruction="",
+            provider="OpenAI Compatible", endpoint="", model="fake", api_key="",
+            temperature=1.0, timeout=90, max_tokens=8096, send_temperature=True,
+            remove_bad=True, remove_terms="", shuffle=False, spaces=False, max_tags=0,
+            structured_mode="Plain Prompt", region_count=1, save_score=0, cache_result=True,
+        )
+        self.assertEqual(result, "usable prompt")
+        self.assertIn("缓存未写入", status)
 
     def test_failed_enqueue_does_not_leak_cancel_event_or_start_worker(self):
         workflow = dict(preset="Danbooru Tags", base_model="Auto", safety="SFW", system_override="", nsfw_injection="", user_instruction="",

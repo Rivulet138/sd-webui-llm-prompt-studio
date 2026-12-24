@@ -533,6 +533,66 @@ class UIEventContractTests(unittest.TestCase):
                 callback = next(n for n in self.tree.body if isinstance(n, ast.FunctionDef) and n.name == call.args[0].id)
                 self.assertEqual(len(callback.args.args), inputs)
 
+    def test_export_button_uses_json_default_without_input_components(self):
+        event = self.event("export_button")
+        callback = next(node for node in self.tree.body if isinstance(node, ast.FunctionDef)
+                        and node.name == "_export_cache")
+        self.assertEqual(event.args[0].id, "_export_cache")
+        self.assertEqual(len(callback.args.defaults), 1)
+        self.assertEqual(callback.args.defaults[0].value, "JSON")
+        self.assertFalse(any(keyword.arg == "inputs" for keyword in event.keywords))
+
+    def test_removed_hidden_cache_controls_have_no_stale_bindings(self):
+        names = {node.id for node in ast.walk(self.tree) if isinstance(node, ast.Name)}
+        element_ids = {node.value for node in ast.walk(self.tree) if isinstance(node, ast.Constant)
+                       and isinstance(node.value, str)}
+        self.assertNotIn("load_selected", names)
+        self.assertNotIn("llm_prompt_studio_system_preview", element_ids)
+        self.assertIn("selected_records", names)
+
+    def test_cache_tables_show_only_prompt_fields(self):
+        expected_headers = {
+            "llm_prompt_studio_cache_table": ["序号", "ID", "格式", "模型", "提示词"],
+            "llm_prompt_studio_processed_result_table": ["序号", "结果 ID", "格式", "模型", "处理结果"],
+        }
+        for elem_id, expected in expected_headers.items():
+            table = next(node for node in ast.walk(self.tree)
+                         if isinstance(node, ast.Call)
+                         and isinstance(node.func, ast.Attribute)
+                         and node.func.attr == "Dataframe"
+                         and any(keyword.arg == "elem_id"
+                                 and isinstance(keyword.value, ast.Constant)
+                                 and keyword.value.value == elem_id
+                                 for keyword in node.keywords))
+            headers = next(keyword.value for keyword in table.keywords if keyword.arg == "headers")
+            self.assertEqual([value.value for value in headers.elts], expected)
+
+        api = ui_functions("_as_rows", "_processed_result_rows", "_prompt_preview",
+                           CACHE_PAGE_SIZE=50)
+        record = {
+            "id": 7, "visible_position": 3, "output_mode": "Plain Prompt",
+            "base_model": "SDXL", "prompt": "one character in a garden",
+            "negative_prompt": "hidden negative", "score": 9,
+            "source_kind": "hidden source",
+        }
+        expected_row = [3, 7, "Plain Prompt", "SDXL", "one character in a garden"]
+        self.assertEqual(api._as_rows([record]), [expected_row])
+        self.assertEqual(api._processed_result_rows([record]), [expected_row])
+        names = {node.id for node in ast.walk(self.tree) if isinstance(node, ast.Name)}
+        self.assertNotIn("record_negative_prompt", names)
+        self.assertNotIn("record_source_kind", names)
+
+    def test_cache_library_repeat_report_is_removed(self):
+        function_names = {node.name for node in self.tree.body if isinstance(node, ast.FunctionDef)}
+        element_ids = {node.value for node in ast.walk(self.tree)
+                       if isinstance(node, ast.Constant) and isinstance(node.value, str)}
+        names = {node.id for node in ast.walk(self.tree) if isinstance(node, ast.Name)}
+        self.assertNotIn("_diversity_report_markdown", function_names)
+        self.assertNotIn("diversity_report_button", names)
+        self.assertNotIn("diversity_fixed_prompt", names)
+        self.assertNotIn("llm_prompt_studio_diversity_report", element_ids)
+        self.assertNotIn("llm_prompt_studio_diversity_fixed_prompt", element_ids)
+
     def test_delete_mode_hides_all_edit_controls(self):
         event = self.event("processed_result_manage_action", "change")
         callback = eval(compile(ast.Expression(event.args[0]), "ui-change", "eval"), {"gr": GR})  # noqa: S307 - evaluates the UI callback expression extracted from the repository source
@@ -548,16 +608,50 @@ class UIEventContractTests(unittest.TestCase):
         self.assertNotIn("删除当前记录", titles)
         self.assertNotIn("按全库序号批量管理", titles)
 
+    def test_png_import_defers_cache_query_to_single_chained_refresh(self):
+        database = Mock()
+        refresh = Mock(return_value=("table", "choices"))
+        api = ui_functions(
+            "_import_plugin_prompts", DB=database, gr=GR,
+            _normalize_png_batch_payload=lambda payload: {
+                "producer": {"name": "test"},
+                "records": [{"prompt": {"positive": "one cat"}, "record_id": "1",
+                             "image": {"filename": "one.png"}}],
+            },
+            _filtered_cache_updates=refresh, _safe_error=str,
+        )
+        database.sync_external_prompts.return_value = {"inserted": 1, "updated": 0, "unchanged": 0}
+
+        status, table, choices = api._import_plugin_prompts({"records": []})
+
+        self.assertIn("导入完成", status)
+        self.assertEqual(table, {})
+        self.assertEqual(choices, {})
+        refresh.assert_not_called()
+        database.sync_external_prompts.assert_called_once()
+
+    def test_png_import_event_has_one_cache_refresh_after_import(self):
+        event = self.event("png_batch_payload", "input")
+        chained = next(node for node in ast.walk(self.tree) if isinstance(node, ast.Call)
+                       and isinstance(node.func, ast.Attribute) and node.func.attr == "then"
+                       and isinstance(node.func.value, ast.Call)
+                       and isinstance(node.func.value.func, ast.Attribute)
+                       and isinstance(node.func.value.func.value, ast.Name)
+                       and node.func.value.func.value.id == "png_batch_payload")
+        self.assertEqual(event.args[0].id, "_import_plugin_prompts")
+        self.assertEqual(next(kw.value.id for kw in event.keywords if kw.arg == "inputs"), "png_batch_payload")
+        self.assertEqual(chained.args[0].id, "_cache_page_update")
+        self.assertEqual(len(next(kw.value for kw in event.keywords if kw.arg == "outputs").elts), 3)
+        self.assertEqual(len(next(kw.value for kw in chained.keywords if kw.arg == "outputs").elts), 4)
+
     def test_original_cache_callbacks_keep_output_contracts(self):
-        api = ui_functions("_load_selected_record", "_selected_values", "_preview_selected", "_delete_previewed_records", "_apply_cache_edit",
-                           DB=Mock(), gr=GR, _load_record=lambda ident: tuple(range(8)),
+        api = ui_functions("_load_selected_record", "_selected_values", "_apply_cache_edit",
+                           DB=Mock(), gr=GR, _load_record=lambda ident: tuple(range(5)),
                            _cache_records=lambda *args: [{"id": 1, "prompt": "one cat"}],
                            _filtered_cache_updates=lambda *args: ({}, []),
                            CACHE_EDIT_OPERATIONS={"追加": "append", "查找替换": "replace"})
-        self.assertEqual(len(api._load_selected_record([])), 8)
-        self.assertEqual(len(api._load_selected_record(["7"])), 8)
-        self.assertEqual(len(api._preview_selected([])), 2)
-        self.assertEqual(len(api._delete_previewed_records(["7"], [])), 3)
+        self.assertEqual(len(api._load_selected_record([])), 5)
+        self.assertEqual(len(api._load_selected_record(["7"])), 5)
         self.assertEqual(len(api._apply_cache_edit("追加", "", ", x", "", 0, "全部", "全部")), 3)
         for owner, expected in (("delete_selected", 3), ("edit_apply", 3), ("delete_positions", 3)):
             event = self.event(owner)

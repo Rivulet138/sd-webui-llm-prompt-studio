@@ -1,0 +1,26 @@
+[
+  {
+    "id": "F01",
+    "source": "(red hair, blue eyes:1.2)",
+    "generated": "(red hair, smiling:1.2)",
+    "mode": "append_end",
+    "delta": "smiling:1.2)",
+    "composed": "(red hair, blue eyes:1.2), smiling:1.2)"
+  },
+  {
+    "id": "F02",
+    "source": "masterpiece",
+    "generated": "masterpiece, cat",
+    "mode": "append_end",
+    "delta": "cat",
+    "composed": "masterpiece, cat"
+  },
+  {
+    "id": "F03",
+    "source": "{{LLM}}, {{LLM}}",
+    "generated": "cat",
+    "mode": "marker",
+    "delta": "cat",
+    "composed": "cat, {{LLM}}"
+  }
+]

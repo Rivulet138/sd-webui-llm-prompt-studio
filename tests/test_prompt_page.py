@@ -1,4 +1,4 @@
-"""Tests for the prompt page: diversity controls, prompt preview, library report."""
+"""Tests for the prompt page diversity controls and prompt preview."""
 import collections
 import random
 import tempfile
@@ -13,7 +13,6 @@ from unittest.mock import Mock
 from test_queue_regressions import StudioDB, ui_functions
 import prompt_studio_core as core
 from prompt_studio_core import _cosine, _tokens, build_operation_instruction, build_system_prompt
-from prompt_studio_diversity import diversity_report, format_report
 
 CONSTANTS = (
     "_DIVERSITY_SETTINGS_KEY",
@@ -33,7 +32,6 @@ FUNCTIONS = (
     "_save_diversity_settings",
     "_reset_diversity_settings",
     "_prompt_preview_text",
-    "_diversity_report_markdown",
     "_prompt_rule_editor",
     "_save_prompt_rule",
     "_reset_prompt_rule",
@@ -77,8 +75,6 @@ class PromptPageTests(unittest.TestCase):
             _safe_error=str,
             build_system_prompt=build_system_prompt,
             build_operation_instruction=build_operation_instruction,
-            diversity_report=diversity_report,
-            format_report=format_report,
             _workflow_settings=lambda: dict(WORKFLOW),
             _resolve_preset_model=lambda preset, model: (preset, model),
             _aligned_preset=lambda preset, model: (preset, False),
@@ -182,26 +178,6 @@ class PromptPageTests(unittest.TestCase):
         self.assertIn("<model_preset>", text)
         self.assertIn("<operation_template>", text)
         self.assertNotIn("预演失败", text)
-
-    # -- library report -----------------------------------------------------
-    def test_report_uses_the_shared_metrics_and_stays_read_only(self):
-        for prompt in (
-            "a young girl stands in a wooden kitchen holding a spoon",
-            "a knight crouches on a stone bridge under heavy rain",
-        ):
-            self.db.save_prompt(prompt)
-        before = (Path(self.tmp.name) / "prompt-page.db").read_bytes()
-        markdown = self.api._diversity_report_markdown(100)
-        self.assertIn("缓存库多样性", markdown)
-        self.assertIn("Vendi", markdown)
-        self.assertEqual((Path(self.tmp.name) / "prompt-page.db").read_bytes(), before)
-
-    def test_report_handles_an_empty_library(self):
-        self.assertIn("空", self.api._diversity_report_markdown(50))
-
-    def test_report_limit_is_clamped(self):
-        self.db.save_prompt("a lone lighthouse on a cliff at dusk")
-        self.assertIn("缓存库多样性", self.api._diversity_report_markdown(999999))
 
 
 if __name__ == "__main__":

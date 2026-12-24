@@ -52,6 +52,7 @@ class MetricBasicsTests(unittest.TestCase):
         self.assertEqual(sorted(clusters[0]), [0, 1])
 
 
+
 class ReportTests(unittest.TestCase):
     def test_report_contains_every_metric_and_reads_sensibly(self):
         texts = [

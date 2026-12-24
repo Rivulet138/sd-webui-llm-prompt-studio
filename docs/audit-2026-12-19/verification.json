@@ -1,0 +1,9 @@
+{
+  "source_changed_during_audit": [],
+  "report_links_checked": 26,
+  "missing_links": [],
+  "business_files_modified_by_audit": false,
+  "runtime_integration": "not executed",
+  "independent_review": "two limited snippet-based reviews; no direct full repository access",
+  "recommendation": "REQUEST CHANGES"
+}

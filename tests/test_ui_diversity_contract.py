@@ -52,7 +52,6 @@ class DiversityUiContractTests(unittest.TestCase):
         for event, function, inputs, outputs in (
             ("diversity_save.click", "_save_diversity_settings", "diversity_controls", "diversity_status"),
             ("diversity_reset.click", "_reset_diversity_settings", None, "[*diversity_controls, diversity_status]"),
-            ("diversity_report_button.click", "_diversity_report_markdown", None, "diversity_report"),
         ):
             with self.subTest(event=event):
                 call = calls[event]

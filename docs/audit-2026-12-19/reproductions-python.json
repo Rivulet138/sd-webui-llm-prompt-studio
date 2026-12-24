@@ -1,0 +1,27 @@
+[
+  {
+    "id": "F01",
+    "source": "(red hair, blue eyes:1.2)",
+    "generated": "(red hair, smiling:1.2)",
+    "actual": "smiling:1.2)",
+    "acceptance": "preserve balanced syntax and the weighted group"
+  },
+  {
+    "id": "F02",
+    "source": "masterpiece",
+    "generated": "masterpiece, cat",
+    "native": "masterpiece, masterpiece, cat",
+    "delta": "cat"
+  },
+  {
+    "id": "F03",
+    "source": "{{LLM}}, {{LLM}}",
+    "generated": "cat",
+    "native": "cat, cat"
+  },
+  {
+    "id": "F04",
+    "load_on_corrupt_file": {},
+    "original_preserved": false
+  }
+]

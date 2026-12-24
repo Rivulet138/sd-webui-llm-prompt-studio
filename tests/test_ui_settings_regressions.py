@@ -7,7 +7,7 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -37,9 +37,10 @@ class LLMSettingsPersistenceTests(unittest.TestCase):
     def settings_api(self, database, credentials):
         return ui_functions(
             "_coerce_bool", "_canonical_provider", "_connection_store",
-            "_connection_settings", "_transform_llm_settings", "_credential_status",
+            "_connection_settings", "_transform_llm_settings", "_load_cache_inference_settings", "_credential_status",
             "_save_llm_settings", "_autosave_llm_settings",
             "_autosave_discovered_models", "_autosave_discovered_transform_models",
+            "_discover_models", "_discover_fallback_model", "_discover_transform_models",
             "_save_transform_llm_settings",
             "_supports_top_k", "_fallback_status", "_load_provider_settings",
             "_load_transform_provider_settings", "_load_fallback_provider_settings",
@@ -49,6 +50,7 @@ class LLMSettingsPersistenceTests(unittest.TestCase):
             DB=database, CREDENTIALS=credentials, PROVIDER_PROFILES=PROVIDER_PROFILES,
             PROVIDER_VALUE_ALIASES={}, get_provider_profile=get_provider_profile,
             validate_endpoint=validate_endpoint, normalize_sampling=normalize_sampling,
+            discover_provider_models=Mock(return_value=[]),
             _safe_error=str, gr=SimpleNamespace(update=lambda **values: values),
         )
 
@@ -61,6 +63,14 @@ class LLMSettingsPersistenceTests(unittest.TestCase):
         self.assertEqual((processing["provider"], processing["endpoint"]), ("", ""))
         self.assertEqual(processing["temperature"], 1.0)
         self.assertEqual(self.api._credential_status("", ""), "请先选择服务商。")
+
+    def test_cache_parameter_loader_returns_migrated_processing_temperature(self):
+        self.db.set_setting("transform_llm_settings_v1", {
+            "version": 1, "provider": "DeepSeek", "endpoint": "https://api.deepseek.com",
+            "model": "deepseek-chat", "temperature": 0.35,
+        })
+        values = self.api._load_cache_inference_settings()
+        self.assertEqual(values[0], 1.0)
 
     def test_save_and_apply_persists_provider_parameters_and_matching_api_key(self):
         result = self.api._save_llm_settings(
@@ -83,7 +93,7 @@ class LLMSettingsPersistenceTests(unittest.TestCase):
             "secret-key",
         )
 
-    def test_saved_temperatures_survive_reload_without_migration_flags(self):
+    def test_legacy_temperatures_are_reset_once_and_new_values_can_be_saved(self):
         self.db.set_setting("llm_connections_v2", {
             "version": 7,
             "active_provider": "DeepSeek",
@@ -97,9 +107,12 @@ class LLMSettingsPersistenceTests(unittest.TestCase):
             "model": "deepseek-chat", "temperature": 0.55,
         })
 
-        self.assertEqual(self.api._connection_settings()["temperature"], 0.35)
-        self.assertEqual(self.api._transform_llm_settings()["temperature"], 0.55)
-        self.assertIsNone(self.db.get_setting("temperature_default_one_migrated"))
+        self.assertEqual(self.api._connection_settings()["temperature"], 1.0)
+        self.assertEqual(self.api._transform_llm_settings()["temperature"], 1.0)
+        self.assertEqual(self.db.get_setting("llm_connections_v2")["version"], 8)
+        self.assertEqual(self.db.get_setting("llm_connections_v2")["providers"]["DeepSeek"]["temperature"], 1.0)
+        self.assertEqual(self.db.get_setting("transform_llm_settings_v1")["version"], 3)
+        self.assertEqual(self.db.get_setting("transform_llm_settings_v1")["temperature"], 1.0)
 
         self.api._save_llm_settings(
             "DeepSeek", "https://api.deepseek.com", "deepseek-chat", "", "", "", "",
@@ -126,7 +139,7 @@ class LLMSettingsPersistenceTests(unittest.TestCase):
     def test_explicit_token_limit_is_preserved_without_version_migration(self):
         for limit in (0, 1024, 4096):
             with self.subTest(limit=limit):
-                stored = {"version": 1, "active_provider": "DeepSeek",
+                stored = {"version": self.api.LLM_CONNECTION_SETTINGS_VERSION, "active_provider": "DeepSeek",
                           "providers": {"DeepSeek": {"max_tokens": limit}}}
                 self.db.set_setting("llm_connections_v2", stored)
                 self.assertEqual(self.api._connection_settings()["max_tokens"], limit)
@@ -299,6 +312,43 @@ class LLMSettingsPersistenceTests(unittest.TestCase):
         self.assertEqual(restored["endpoint"], "https://processing.example/v1")
         self.assertEqual(credentials.resolve("", restored["provider"], restored["endpoint"]), "processing-key")
 
+    def test_empty_model_discovery_preserves_current_models(self):
+        self.api.discover_provider_models.return_value = []
+        generation, status = self.api._discover_models(
+            "OpenAI Compatible", "https://generation.example/v1", "", 30, "kept-generator",
+        )
+        fallback, fallback_status = self.api._discover_fallback_model(
+            "OpenAI Compatible", "https://backup.example/v1", "", 30, "kept-backup",
+        )
+        processing, processing_status = self.api._discover_transform_models(
+            "OpenAI Compatible", "https://processing.example/v1", "", 30, "kept-processor",
+        )
+        self.assertEqual(generation["value"], "kept-generator")
+        self.assertEqual(generation["choices"], ["kept-generator"])
+        self.assertIn("未获取到模型", status)
+        self.assertEqual(fallback["value"], "kept-backup")
+        self.assertIn("未获取到备用模型", fallback_status)
+        self.assertEqual(processing["value"], "kept-processor")
+        self.assertEqual(processing["choices"], ["kept-processor"])
+        self.assertIn("未获取到处理模型", processing_status)
+
+    def test_model_discovery_preserves_manual_current_value(self):
+        self.api.discover_provider_models.return_value = ["fresh-model"]
+        generation, _ = self.api._discover_models(
+            "OpenAI Compatible", "https://generation.example/v1", "", 30, "manual-generator",
+        )
+        fallback, _ = self.api._discover_fallback_model(
+            "OpenAI Compatible", "https://backup.example/v1", "", 30, "manual-backup",
+        )
+        processing, _ = self.api._discover_transform_models(
+            "OpenAI Compatible", "https://processing.example/v1", "", 30, "manual-processor",
+        )
+        self.assertEqual(generation["value"], "manual-generator")
+        self.assertEqual(generation["choices"], ["manual-generator", "fresh-model"])
+        self.assertEqual(fallback["value"], "manual-backup")
+        self.assertEqual(processing["value"], "manual-processor")
+        self.assertEqual(processing["choices"], ["manual-processor", "fresh-model"])
+
     def test_failed_model_discovery_preserves_error_without_saving(self):
         generation_save = Mock()
         processing_save = Mock()
@@ -345,7 +395,7 @@ class LLMSettingsEventTests(unittest.TestCase):
         assignments.sort(key=lambda node: node.lineno)
         namespace = {
             node.id: SimpleNamespace(blur=f"{node.id}.blur", submit=f"{node.id}.submit",
-                                     input=f"{node.id}.input")
+                                     input=f"{node.id}.input", change=f"{node.id}.change")
             for assignment in assignments for node in ast.walk(assignment)
             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
             and node.id not in {"control", "event"}
@@ -358,14 +408,61 @@ class LLMSettingsEventTests(unittest.TestCase):
                                "top_p", "top_k"}
         processing_text = {"transform_endpoint", "transform_api_key"}
         processing_controls = {f"transform_{name}" for name in generation_controls}
-        for name, text_controls, input_controls in (
+        for name, text_controls, changed_controls in (
             ("connection_autosave_triggers", generation_text, generation_controls),
             ("transform_connection_autosave_triggers", processing_text, processing_controls),
         ):
             with self.subTest(triggers=name):
                 expected = {f"{control}.{event}" for control in text_controls for event in ("blur", "submit")}
-                expected.update(f"{control}.input" for control in input_controls)
+                expected.update(f"{control}.change" for control in changed_controls)
                 self.assertEqual(set(namespace[name]), expected)
+
+    def test_temperature_controls_default_to_one_and_cache_settings_refresh_on_tab_select(self):
+        temperature_defaults = {}
+        for assignment in ast.walk(self.ui):
+            if not isinstance(assignment, ast.Assign):
+                continue
+            for target in assignment.targets:
+                if isinstance(target, ast.Name) and target.id in {"temperature", "transform_temperature"}:
+                    call = assignment.value
+                    value = next(keyword.value for keyword in call.keywords if keyword.arg == "value")
+                    temperature_defaults[target.id] = ast.literal_eval(value)
+        self.assertEqual(temperature_defaults, {"temperature": 1.0, "transform_temperature": 1.0})
+        source_tree = ast.parse((ROOT / "scripts/prompt_studio_ui.py").read_text(encoding="utf-8"))
+        excluded_from_host_config = {
+            target.value.id
+            for assignment in ast.walk(source_tree)
+            if isinstance(assignment, ast.Assign)
+            and isinstance(assignment.value, ast.Constant)
+            and assignment.value.value is True
+            for target in assignment.targets
+            if isinstance(target, ast.Attribute)
+            and target.attr == "do_not_save_to_config"
+            and isinstance(target.value, ast.Name)
+            and target.value.id in {"temperature", "transform_temperature", "cache_temperature"}
+        }
+        self.assertEqual(excluded_from_host_config,
+                         {"temperature", "transform_temperature", "cache_temperature"})
+
+        helper = next(node for node in source_tree.body
+                      if isinstance(node, ast.FunctionDef) and node.name == "_create_inline_cache_panel")
+        cache_temperature = next(node for node in ast.walk(helper) if isinstance(node, ast.Assign)
+                                 and any(isinstance(target, ast.Name) and target.id == "cache_temperature"
+                                         for target in node.targets))
+        cache_value = next(keyword.value for keyword in cache_temperature.value.keywords if keyword.arg == "value")
+        self.assertEqual(ast.literal_eval(cache_value), 1.0)
+        self.assertTrue(any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                            and node.func.attr == "select" for node in ast.walk(helper)))
+
+    def test_transform_model_discovery_receives_the_unsaved_current_model(self):
+        calls = [node for node in ast.walk(self.ui) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
+                 and node.func.value.id == "transform_discover_models" and node.func.attr == "click"]
+        self.assertEqual(len(calls), 1)
+        inputs = next(keyword.value for keyword in calls[0].keywords if keyword.arg == "inputs")
+        self.assertEqual([node.id for node in inputs.elts], [
+            "transform_provider", "transform_endpoint", "transform_api_key", "transform_timeout", "transform_model",
+        ])
 
     def test_autosave_updates_only_status_and_provider_selection_uses_user_input(self):
         calls = [node for node in ast.walk(self.ui) if isinstance(node, ast.Call)]
@@ -507,7 +604,8 @@ class WildcardDirectoryTests(unittest.TestCase):
 
     def api(self, database):
         return ui_functions(
-            "_index_wildcards", "_auto_index_wildcards", "_save_workflow_values",
+            "_index_wildcards", "_auto_index_wildcards", "_refresh_wildcard_view", "_save_workflow_values",
+            constants=("_WILDCARD_INDEX_STATUS",),
             DB=database, DEFAULT_WILDCARDS=self.default,
             _workflow_settings=lambda: database.get_setting("workflow_settings_v1", {}),
             _resolve_preset_model=lambda preset, model: (preset, model),
@@ -527,7 +625,7 @@ class WildcardDirectoryTests(unittest.TestCase):
         for key, value in self.workflow.items():
             if key != "wildcard_path":
                 self.assertEqual(workflow[key], value)
-        self.assertEqual(self.api(reopened)._auto_index_wildcards(), (0, 1))
+        self.assertIn("共 1 个词条", self.api(reopened)._auto_index_wildcards())
         self.assertEqual(reopened.wildcard_matches(""), ["custom_term"])
 
     def test_failed_index_keeps_previous_directory_and_index(self):
@@ -543,6 +641,122 @@ class WildcardDirectoryTests(unittest.TestCase):
         self.assertIn("索引完成", status)
         self.assertEqual(self.db.get_setting("workflow_settings_v1")["wildcard_path"],
                          str(self.default))
+
+    def initial_controls(self):
+        tree = ast.parse((ROOT / "scripts/prompt_studio_ui.py").read_text(encoding="utf-8"))
+        ui = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "on_ui_tabs")
+        prefix = ui.body[:next(index for index, node in enumerate(ui.body) if isinstance(node, ast.With))]
+        names = ("wildcard_status", "wildcard_category", "wildcard_results")
+        controls = sorted((node for node in ast.walk(ui) if isinstance(node, ast.Assign)
+                           and any(isinstance(target, ast.Name) and target.id in names for target in node.targets)),
+                          key=lambda node: node.lineno)
+        namespace = dict(self.api(self.db)._auto_index_wildcards.__globals__)
+        namespace.update(
+            _connection_settings=lambda: {}, _ranbooru_link_settings=lambda: {}, RESULT_DB=self.db,
+            gr=SimpleNamespace(Markdown=lambda *args, **kwargs: args[0], Dropdown=lambda **kwargs: kwargs),
+        )
+        exec(compile(ast.Module(body=prefix + controls, type_ignores=[]), str(ROOT / "scripts/prompt_studio_ui.py"), "exec"), namespace)  # noqa: S102 - executes repository initialization and control expressions in isolation
+        return tuple(namespace[name] for name in names)
+
+    def test_first_ui_build_indexes_before_initializing_controls(self):
+        with patch.object(self.db, "index_wildcards", wraps=self.db.index_wildcards) as index:
+            status, category, results = self.initial_controls()
+        index.assert_called_once_with(str(self.default))
+        self.assertIn("共 1 个词条", status)
+        self.assertEqual(category["choices"], ["全部", "terms"])
+        self.assertEqual(results["choices"], ["default_term"])
+
+    def test_first_ui_build_uses_saved_custom_directory(self):
+        self.db.set_setting("workflow_settings_v1", {**self.workflow, "wildcard_path": str(self.custom)})
+        status, category, results = self.initial_controls()
+        self.assertIn("共 1 个词条", status)
+        self.assertEqual(category["choices"], ["全部", "terms"])
+        self.assertEqual(results["choices"], ["custom_term"])
+
+    def test_startup_failure_is_visible_and_retains_cached_terms(self):
+        self.db.index_wildcards(self.default)
+        self.db.set_setting("workflow_settings_v1", {**self.workflow, "wildcard_path": str(self.root / "missing")})
+        status, category, results = self.initial_controls()
+        self.assertIn("索引失败", status)
+        self.assertIn("missing", status)
+        self.assertEqual(results["choices"], ["default_term"])
+        self.assertEqual(category["choices"], ["全部", "terms"])
+
+    def test_startup_without_saved_directory_uses_default(self):
+        self.db.set_setting("workflow_settings_v1", {**self.workflow, "wildcard_path": ""})
+        status = self.api(self.db)._auto_index_wildcards()
+        self.assertIn("共 1 个词条", status)
+        self.assertEqual(self.db.wildcard_matches(""), ["default_term"])
+
+    def test_empty_lexicon_is_ready_with_zero_terms(self):
+        (self.default / "terms.txt").unlink()
+        status, category, results = self.initial_controls()
+        self.assertIn("共 0 个词条", status)
+        self.assertEqual(category["choices"], ["全部"])
+        self.assertEqual(results["choices"], [])
+
+    def test_restart_updates_added_and_deleted_lexicon_files(self):
+        self.initial_controls()
+        (self.default / "terms.txt").unlink()
+        (self.default / "updated.txt").write_text("updated_term\n", encoding="utf-8")
+        status, category, results = self.initial_controls()
+        self.assertIn("共 1 个词条", status)
+        self.assertEqual(category["choices"], ["全部", "updated"])
+        self.assertEqual(results["choices"], ["updated_term"])
+
+    def test_startup_failure_without_cache_keeps_controls_usable(self):
+        self.db.set_setting("workflow_settings_v1", {**self.workflow, "wildcard_path": str(self.root / "missing")})
+        status, category, results = self.initial_controls()
+        self.assertIn("索引失败", status)
+        self.assertEqual(category["choices"], ["全部"])
+        self.assertEqual(results["choices"], [])
+        status, matches, _ = self.api(self.db)._index_wildcards(str(self.custom))
+        self.assertIn("索引完成", status)
+        self.assertEqual(matches["choices"], ["custom_term"])
+
+    def test_app_started_does_not_repeat_ui_index_and_supports_api_only(self):
+        tree = ast.parse((ROOT / "scripts/prompt_studio_ui.py").read_text(encoding="utf-8"))
+        callback = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "on_app_started")
+        # Only run the index prelude, before unrelated FastAPI route registration.
+        callback.body = callback.body[:next(index for index, node in enumerate(callback.body) if isinstance(node, ast.Try))]
+        index = Mock()
+        namespace = {"_auto_index_wildcards": index}
+        exec(compile(ast.Module(body=[callback], type_ignores=[]), str(ROOT / "scripts/prompt_studio_ui.py"), "exec"), namespace)  # noqa: S102 - isolates the repository callback prelude
+        namespace["on_app_started"](object(), object())
+        index.assert_not_called()
+        namespace["on_app_started"](None, object())
+        index.assert_called_once_with()
+
+    def test_browser_load_reads_latest_manual_index_without_scanning(self):
+        api = self.api(self.db)
+        api._auto_index_wildcards()
+        (self.custom / "terms.txt").rename(self.custom / "new_category.txt")
+        expected_status, *_ = api._index_wildcards(str(self.custom))
+        with patch.object(self.db, "index_wildcards") as index:
+            status, matches, categories = api._refresh_wildcard_view()
+        index.assert_not_called()
+        self.assertEqual(status, expected_status)
+        self.assertEqual(matches["choices"], ["custom_term"])
+        self.assertEqual(categories["choices"], ["全部", "new_category"])
+
+    def test_browser_load_preserves_startup_error_and_manual_recovery(self):
+        self.db.set_setting("workflow_settings_v1", {**self.workflow, "wildcard_path": str(self.root / "missing")})
+        api = self.api(self.db)
+        error = api._auto_index_wildcards()
+        self.assertIn("索引失败", error)
+        self.assertEqual(api._refresh_wildcard_view()[0], error)
+        status, *_ = api._index_wildcards(str(self.custom))
+        self.assertIn("索引完成", status)
+        self.assertEqual(api._refresh_wildcard_view()[0], status)
+
+    def test_browser_load_preserves_manual_index_failure(self):
+        api = self.api(self.db)
+        api._auto_index_wildcards()
+        error, *_ = api._index_wildcards(str(self.root / "missing"))
+        status, matches, _ = api._refresh_wildcard_view()
+        self.assertEqual(status, error)
+        self.assertIn("索引失败", status)
+        self.assertEqual(matches["choices"], ["default_term"])
 
 
 class BatchTemperatureFloorTests(unittest.TestCase):

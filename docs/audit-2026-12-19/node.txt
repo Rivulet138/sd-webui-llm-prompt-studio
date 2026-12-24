@@ -1,0 +1,400 @@
+TAP version 13
+# Subtest: inline and auto-loop generation send the current combined model preset
+ok 1 - inline and auto-loop generation send the current combined model preset
+  ---
+  duration_ms: 5.3945
+  ...
+# Subtest: inline templates stay disabled by default and preserve an explicit blank selection
+ok 2 - inline templates stay disabled by default and preserve an explicit blank selection
+  ---
+  duration_ms: 1.5205
+  ...
+# Subtest: readTxt2imgSettings reads current scheduler, styles, and Hires controls
+ok 3 - readTxt2imgSettings reads current scheduler, styles, and Hires controls
+  ---
+  duration_ms: 2.1964
+  ...
+# Subtest: native config restores actual controls after mount without saving or generating on UI ticks
+ok 4 - native config restores actual controls after mount without saving or generating on UI ticks
+  ---
+  duration_ms: 13.1359
+  ...
+# Subtest: late restoration preserves user edits and saves merged config only
+ok 5 - late restoration preserves user edits and saves merged config only
+  ---
+  duration_ms: 30.0493
+  ...
+# Subtest: native prepare fetches durable progress and sends null unless cursor was manually edited
+ok 6 - native prepare fetches durable progress and sends null unless cursor was manually edited
+  ---
+  duration_ms: 2.7607
+  ...
+# Subtest: busy Generate clicks preserve the claim awaiting Gradio submission
+ok 7 - busy Generate clicks preserve the claim awaiting Gradio submission
+  ---
+  duration_ms: 1.7429
+  ...
+# Subtest: native claims travel in serialized submit arguments without textbox events
+ok 8 - native claims travel in serialized submit arguments without textbox events
+  ---
+  duration_ms: 3.4171
+  ...
+# Subtest: a later submit wrapper cannot remove the native claim from the final payload
+ok 9 - a later submit wrapper cannot remove the native claim from the final payload
+  ---
+  duration_ms: 1.6824
+  ...
+# Subtest: submit rejects programmatic prompt changes made after prepare captured the base
+ok 10 - submit rejects programmatic prompt changes made after prepare captured the base
+  ---
+  duration_ms: 1.7326
+  ...
+# Subtest: native launch waits for serialized submission despite earlier UI activity
+ok 11 - native launch waits for serialized submission despite earlier UI activity
+  ---
+  duration_ms: 2.4156
+  ...
+# Subtest: a cancelled browser wait keeps the still-running Forge task busy
+ok 12 - a cancelled browser wait keeps the still-running Forge task busy
+  ---
+  duration_ms: 1.926
+  ...
+# Subtest: 250 native generations submit one claim each without prompt input churn
+ok 13 - 250 native generations submit one claim each without prompt input churn
+  ---
+  duration_ms: 102.817
+  ...
+# Subtest: native cache does not intercept Forge gallery upscale submit arguments
+ok 14 - native cache does not intercept Forge gallery upscale submit arguments
+  ---
+  duration_ms: 0.7852
+  ...
+# Subtest: unprepared native submit cannot silently generate with the base prompt
+ok 15 - unprepared native submit cannot silently generate with the base prompt
+  ---
+  duration_ms: 0.7976
+  ...
+# Subtest: native injection advances the cursor before Forge completes without polling
+ok 16 - native injection advances the cursor before Forge completes without polling
+  ---
+  duration_ms: 1.6809
+  ...
+# Subtest: native zero-output completion retains the cursor advanced at injection
+ok 17 - native zero-output completion retains the cursor advanced at injection
+  ---
+  duration_ms: 1.8231
+  ...
+# Subtest: native stop after injection preserves the full injected cursor and removes claims
+ok 18 - native stop after injection preserves the full injected cursor and removes claims
+  ---
+  duration_ms: 1.8503
+  ...
+# Subtest: prepare actual cursor stays visible when progress advanced after the state read
+ok 19 - prepare actual cursor stays visible when progress advanced after the state read
+  ---
+  duration_ms: 1.3882
+  ...
+# Subtest: native status reports injection without waiting for image completion counts
+ok 20 - native status reports injection without waiting for image completion counts
+  ---
+  duration_ms: 1.5068
+  ...
+# Subtest: native browser failure never claims backend work was uncommitted
+ok 21 - native browser failure never claims backend work was uncommitted
+  ---
+  duration_ms: 1.4927
+  ...
+# Subtest: dual-model native rounds prepare once per batch and retain the fixed base prompt
+ok 22 - dual-model native rounds prepare once per batch and retain the fixed base prompt
+  ---
+  duration_ms: 1.6771
+  ...
+# Subtest: dual-model script is not accepted for native img2img cache injection
+ok 23 - dual-model script is not accepted for native img2img cache injection
+  ---
+  duration_ms: 1.1963
+  ...
+# Subtest: selected Forge script rejects before prepare or native click
+ok 24 - selected Forge script rejects before prepare or native click
+  ---
+  duration_ms: 1.4101
+  ...
+# Subtest: state read and save errors are visible and never trigger generation
+ok 25 - state read and save errors are visible and never trigger generation
+  ---
+  duration_ms: 19.4509
+  ...
+# Subtest: trusted Gradio dropdown selection persists, including during async restoration
+ok 26 - trusted Gradio dropdown selection persists, including during async restoration
+  ---
+  duration_ms: 1.7205
+  ...
+# Subtest: nullable processed progress remains blank and manual cursors stay source scoped
+ok 27 - nullable processed progress remains blank and manual cursors stay source scoped
+  ---
+  duration_ms: 1.5121
+  ...
+# Subtest: native completion or browser failure discards queued clicks without rolling back injection
+ok 28 - native completion or browser failure discards queued clicks without rolling back injection
+  ---
+  duration_ms: 2.398
+  ...
+# Subtest: cancelled native batches keep the full injection cursor without completion accounting
+ok 29 - cancelled native batches keep the full injection cursor without completion accounting
+  ---
+  duration_ms: 1.3069
+  ...
+# Subtest: script changes during prepare are rejected before native click
+ok 30 - script changes during prepare are rejected before native click
+  ---
+  duration_ms: 1.2462
+  ...
+# Subtest: invalid prepare or transport failure never publishes an injection cursor or launches Forge
+ok 31 - invalid prepare or transport failure never publishes an injection cursor or launches Forge
+  ---
+  duration_ms: 4.7374
+  ...
+# Subtest: plugin never replaces page-global timers or RAF
+ok 32 - plugin never replaces page-global timers or RAF
+  ---
+  duration_ms: 0.7845
+  ...
+# Subtest: hidden-page waits use only the plugin Worker scheduler
+ok 33 - hidden-page waits use only the plugin Worker scheduler
+  ---
+  duration_ms: 4.1147
+  ...
+# Subtest: Worker-unsupported waits retain native scheduling in either visibility state
+ok 34 - Worker-unsupported waits retain native scheduling in either visibility state
+  ---
+  duration_ms: 27.3821
+  ...
+# Subtest: waits started before hiding already use the Worker scheduler
+ok 35 - waits started before hiding already use the Worker scheduler
+  ---
+  duration_ms: 1.203
+  ...
+# Subtest: server queue renders status without accessing legacy image payloads
+ok 36 - server queue renders status without accessing legacy image payloads
+  ---
+  duration_ms: 1.0607
+  ...
+# Subtest: server queue watcher stops immediately on permanent HTTP errors
+ok 37 - server queue watcher stops immediately on permanent HTTP errors
+  ---
+  duration_ms: 1.4125
+  ...
+# Subtest: server queue watcher bounds transient failures
+ok 38 - server queue watcher bounds transient failures
+  ---
+  duration_ms: 43.4828
+  ...
+# Subtest: server queue watcher does not retry authentication failures
+ok 39 - server queue watcher does not retry authentication failures
+  ---
+  duration_ms: 1.0941
+  ...
+# Subtest: native cache claims remain token-bound and recoverable
+ok 40 - native cache claims remain token-bound and recoverable
+  ---
+  duration_ms: 0.2417
+  ...
+# Subtest: linked runs always remove their own prompt listeners
+ok 41 - linked runs always remove their own prompt listeners
+  ---
+  duration_ms: 0.2704
+  ...
+# Subtest: native generation restores claims and finishes linked runs
+ok 42 - native generation restores claims and finishes linked runs
+  ---
+  duration_ms: 0.1468
+  ...
+# Subtest: programmatic prompt writes synchronize linked-run state
+ok 43 - programmatic prompt writes synchronize linked-run state
+  ---
+  duration_ms: 0.17
+  ...
+# Subtest: inline controls retain their public cancellation API
+ok 44 - inline controls retain their public cancellation API
+  ---
+  duration_ms: 0.7247
+  ...
+# Subtest: generation defers all deadlines to the backend, including retries and fallback
+ok 45 - generation defers all deadlines to the backend, including retries and fallback
+  ---
+  duration_ms: 1.7126
+  ...
+# Subtest: legal 90 to 600 second inline generation keeps its request ID and succeeds
+ok 46 - legal 90 to 600 second inline generation keeps its request ID and succeeds
+  ---
+  duration_ms: 2.0704
+  ...
+# Subtest: ordinary state requests still time out at exactly fifteen seconds
+ok 47 - ordinary state requests still time out at exactly fifteen seconds
+  ---
+  duration_ms: 1.077
+  ...
+# Subtest: inline timeout cancels the exact slot and ID before clearing it, once per request
+ok 48 - inline timeout cancels the exact slot and ID before clearing it, once per request
+  ---
+  duration_ms: 2.1661
+  ...
+# Subtest: timeout cancellation failure preserves the timeout error and clears local state
+ok 49 - timeout cancellation failure preserves the timeout error and clears local state
+  ---
+  duration_ms: 0.9206
+  ...
+# Subtest: repeated user stop sends one inline cancel and aborts the generation transport
+ok 50 - repeated user stop sends one inline cancel and aborts the generation transport
+  ---
+  duration_ms: 1.8983
+  ...
+# Subtest: user stop racing the timeout does not duplicate backend cancellation
+ok 51 - user stop racing the timeout does not duplicate backend cancellation
+  ---
+  duration_ms: 1.0346
+  ...
+# Subtest: HTTP and network failures clear inline state without sending timeout cancellation
+ok 52 - HTTP and network failures clear inline state without sending timeout cancellation
+  ---
+  duration_ms: 2.174
+  ...
+# Subtest: inline JSON body keeps its ID and abort signal until parsing completes
+ok 53 - inline JSON body keeps its ID and abort signal until parsing completes
+  ---
+  duration_ms: 1.6409
+  ...
+# Subtest: stop during inline JSON parsing aborts the body and cancels the exact request once
+ok 54 - stop during inline JSON parsing aborts the body and cancels the exact request once
+  ---
+  duration_ms: 2.1383
+  ...
+# Subtest: an explicit finite request budget includes response JSON reading
+ok 55 - an explicit finite request budget includes response JSON reading
+  ---
+  duration_ms: 0.9683
+  ...
+# Subtest: an explicit inline deadline during JSON parsing cancels before ID cleanup
+ok 56 - an explicit inline deadline during JSON parsing cancels before ID cleanup
+  ---
+  duration_ms: 0.9805
+  ...
+# Subtest: tracked running tasks do not read log or status text until completion
+ok 57 - tracked running tasks do not read log or status text until completion
+  ---
+  duration_ms: 0.9987
+  ...
+# Subtest: deferred log reads retain terminal errors and task ownership checks
+ok 58 - deferred log reads retain terminal errors and task ownership checks
+  ---
+  duration_ms: 1.3365
+  ...
+# Subtest: legacy task-ID-free completion still reads status
+ok 59 - legacy task-ID-free completion still reads status
+  ---
+  duration_ms: 0.6317
+  ...
+# Subtest: prepare returns authoritative state without an additional state request
+ok 60 - prepare returns authoritative state without an additional state request
+  ---
+  duration_ms: 3.3026
+  ...
+# Subtest: unrelated UI updates skip control scans but retain submit wrappers and remounts
+ok 61 - unrelated UI updates skip control scans but retain submit wrappers and remounts
+  ---
+  duration_ms: 1.987
+  ...
+# Subtest: UI bindings discover panels mounted after initial page setup
+ok 62 - UI bindings discover panels mounted after initial page setup
+  ---
+  duration_ms: 1.1514
+  ...
+# Subtest: identical queue snapshots do not write DOM and replaced hosts still render
+ok 63 - identical queue snapshots do not write DOM and replaced hosts still render
+  ---
+  duration_ms: 0.8303
+  ...
+# Subtest: large queue views bound visible rows and show the active portion
+ok 64 - large queue views bound visible rows and show the active portion
+  ---
+  duration_ms: 0.7532
+  ...
+# Subtest: late initial state cannot overwrite the cursor returned by prepare or user edits
+ok 65 - late initial state cannot overwrite the cursor returned by prepare or user edits
+  ---
+  duration_ms: 1.3754
+  ...
+# Subtest: queue render tolerates HTML normalization and recovers after transient errors
+ok 66 - queue render tolerates HTML normalization and recovers after transient errors
+  ---
+  duration_ms: 0.9196
+  ...
+# Subtest: queue rendering limits do not change completion accounting
+ok 67 - queue rendering limits do not change completion accounting
+  ---
+  duration_ms: 4.846
+  ...
+# Subtest: partially mounted panels install late generation buttons without duplicate bindings
+ok 68 - partially mounted panels install late generation buttons without duplicate bindings
+  ---
+  duration_ms: 1.3641
+  ...
+# Subtest: unchanged historical errors do not fail a completed tracked task
+ok 69 - unchanged historical errors do not fail a completed tracked task
+  ---
+  duration_ms: 0.8548
+  ...
+# Subtest: a field mounted during dropdown restoration is restored after the in-flight pass
+ok 70 - a field mounted during dropdown restoration is restored after the in-flight pass
+  ---
+  duration_ms: 1.4445
+  ...
+# Subtest: loading the script twice preserves a single interceptor and submit bridge
+ok 71 - loading the script twice preserves a single interceptor and submit bridge
+  ---
+  duration_ms: 2.9098
+  ...
+# Subtest: Gradio-swallowed submit exceptions reach the plugin immediately
+ok 72 - Gradio-swallowed submit exceptions reach the plugin immediately
+  ---
+  duration_ms: 3.6343
+  ...
+# Subtest: failed launch before submit capture does not report an injected or advanced batch
+ok 73 - failed launch before submit capture does not report an injected or advanced batch
+  ---
+  duration_ms: 1.5853
+  ...
+# Subtest: native launch keeps its claim while Gradio collects inputs for more than ten seconds
+ok 74 - native launch keeps its claim while Gradio collects inputs for more than ten seconds
+  ---
+  duration_ms: 8.7353
+  ...
+# Subtest: native submit waiting remains cancellable and has a finite deadline
+ok 75 - native submit waiting remains cancellable and has a finite deadline
+  ---
+  duration_ms: 15.3986
+  ...
+# Subtest: busy native Generate clicks coalesce before reading settings or replacing status
+ok 76 - busy native Generate clicks coalesce before reading settings or replacing status
+  ---
+  duration_ms: 2.0207
+  ...
+# Subtest: fixed prompt overlap follows the shared Python/browser contract
+ok 77 - fixed prompt overlap follows the shared Python/browser contract
+  ---
+  duration_ms: 2.9429
+  ...
+# Subtest: fixed prompt composition preserves write modes and technical tokens
+ok 78 - fixed prompt composition preserves write modes and technical tokens
+  ---
+  duration_ms: 1.2055
+  ...
+1..78
+# tests 78
+# suites 0
+# pass 78
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 403.0162

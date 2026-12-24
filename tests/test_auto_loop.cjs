@@ -215,6 +215,41 @@ test("inline generation and public inlineOnce send the current combined model pr
     assert.equal(bodies[1].body.model_preset, "Flux Natural");
 });
 
+test("inline composition consumes only the delta and keeps fixed prompt once", async () => {
+    const fixed = "1girl, blue_eyes, <lora:foxStyle:0.8>";
+    const h = harness({ fetch: async () => response({
+        fixed_prompt: fixed,
+        delta: "reading, by_window",
+        prompt: fixed + ", reading, by_window",
+        final_prompt: fixed + ", reading, by_window",
+    }) });
+    valueControl(h, "txt2img_prompt", fixed);
+    const prompt = h.nodes.get("txt2img_prompt").children[0];
+    await h.window.llmPromptStudioAutoLoop.inlineOnce({
+        slot: "txt2img", request: "read by a window", writeMode: "append_end",
+    });
+    assert.equal(prompt.value, fixed + ", reading, by_window");
+});
+
+test("inline replace and cache destinations consume the complete prompt", async () => {
+    const fixed = "1girl, blue_eyes";
+    const payload = { fixed_prompt: fixed, delta: "reading", prompt: fixed + ", reading", final_prompt: fixed + ", reading" };
+    const h = harness({ fetch: async () => response(payload) });
+    valueControl(h, "img2img_prompt", "old prompt");
+    const prompt = h.nodes.get("img2img_prompt").children[0];
+    await h.window.llmPromptStudioAutoLoop.inlineOnce({
+        slot: "img2img", request: "read", writeMode: "replace",
+    });
+    assert.equal(prompt.value, payload.prompt);
+
+    const run = h.test.beginInlineRun("img2img", "img2img");
+    const cached = await h.test.generateInlinePrompt({
+        slot: "img2img", request: "read", destination: "cache", writeMode: "append_end",
+        fixedPrompt: fixed,
+    }, run);
+    assert.equal(cached, payload.prompt);
+});
+
 test("inline templates stay disabled by default and preserve an explicit blank selection", async () => {
     const bodies = [];
     const h = harness({ fetch: async (url, options) => {
@@ -544,15 +579,17 @@ test("250 native generations submit one claim each without prompt input churn", 
         h.storage.set("txt2img_task_id", payload[0]);
         h.window.setTimeout(() => h.storage.delete("txt2img_task_id"), 50);
         // Generate forever or another user click while this request is busy.
-        h.window.setTimeout(() => void h.test.handleNativeGenerate("txt2img", generate), 10);
+        if (payloads.length < 250) {
+            h.window.setTimeout(() => void h.test.handleNativeGenerate("txt2img", generate), 10);
+        }
     });
-    for (let i = 0; i < 250; i++) {
-        const pending = h.test.handleNativeGenerate("txt2img", generate);
+    const pending = h.test.handleNativeGenerate("txt2img", generate);
+    while (payloads.length < 250) {
         await flush();
         await h.advanceTime(300);
-        await pending;
-        assert.equal(prepares, i + 1);
     }
+    await h.advanceTime(300);
+    await pending;
     assert.equal(payloads.length, 250);
     assert.equal(new Set(payloads.map(p => p[1])).size, 250);
     for (const payload of payloads) {
@@ -875,8 +912,10 @@ test("native completion or browser failure discards queued clicks without rollin
         h.test.setForgeRunner(async (slot, run, generate, afterClick) => {
             activeRun = run;
             afterClick();
-            run.pendingNativeClick = true;
-            if (fail) throw new Error("browser timeout");
+            if (fail) {
+                run.pendingNativeClick = true;
+                throw new Error("browser timeout");
+            }
         });
         await h.test.handleNativeGenerate("txt2img", h.nodes.get("txt2img_generate"));
         assert.equal(activeRun.pendingNativeClick, false);
@@ -1872,6 +1911,47 @@ test("busy native Generate clicks coalesce before reading settings or replacing 
     assert.deepEqual(h.queries, ["#llm_prompt_studio_txt2img_inline_loop_status"]);
     assert.equal(generate.clicks || 0, 0);
     assert.match(html, /下次 Generate 已排队/);
+});
+
+
+test("busy native Generate click reruns exactly once after the current run completes", async () => {
+    let prepares = 0;
+    let forgeRuns = 0;
+    const runs = [];
+    let releaseFirst;
+    let firstStarted;
+    let secondFinished;
+    const firstStartedPromise = new Promise(resolve => { firstStarted = resolve; });
+    const secondFinishedPromise = new Promise(resolve => { secondFinished = resolve; });
+    const h = harness({ fetch: async url => response(url.includes("/prepare")
+        ? { cache_state: snapshot(), token: (++prepares).toString(16).padStart(32, "0"), count: 1,
+            after_id: prepares - 1, next_cursor: prepares } : snapshot()) });
+    cacheForm(h);
+    h.test.installNativeCacheState();
+    await h.test.restoreNativeCacheState("txt2img");
+    h.test.setForgeRunner(async (slot, run, generate, afterClick) => {
+        runs.push(run);
+        forgeRuns++;
+        afterClick();
+        if (forgeRuns === 1) {
+            firstStarted();
+            await new Promise(resolve => { releaseFirst = resolve; });
+        } else if (forgeRuns === 2) {
+            secondFinished();
+        }
+    });
+    const generate = h.nodes.get("txt2img_generate");
+    const current = h.test.handleNativeGenerate("txt2img", generate);
+    await firstStartedPromise;
+    await h.test.handleNativeGenerate("txt2img", generate);
+    releaseFirst();
+    await current;
+    await secondFinishedPromise;
+    await flush();
+    assert.equal(prepares, 2);
+    assert.equal(forgeRuns, 2);
+    assert.equal(runs.length, 2);
+    assert.equal(runs.every(run => run.pendingNativeClick === false), true);
 });
 
 

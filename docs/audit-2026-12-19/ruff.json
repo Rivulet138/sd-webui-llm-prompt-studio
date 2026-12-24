@@ -1,0 +1,1281 @@
+[
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 25,
+      "row": 3
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\scripts\\llm_prompt_studio.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import os\r\nimport sys\r\nfrom pathlib import Path\r\n\r\n",
+          "end_location": {
+            "column": 1,
+            "row": 6
+          },
+          "location": {
+            "column": 1,
+            "row": 1
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 1
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 1,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 37,
+      "row": 22
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\scripts\\llm_prompt_studio.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "from prompt_studio_ui import (\r\n    capture_prompt_component,\r\n    inject_inline_before_negative,\r\n    on_app_started,\r\n    on_ui_tabs,\r\n)\r\n\r\nfrom modules import script_callbacks\r\n\r\n",
+          "end_location": {
+            "column": 1,
+            "row": 24
+          },
+          "location": {
+            "column": 1,
+            "row": 21
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 21
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 21,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 33,
+      "row": 29
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\scripts\\prompt_studio_core.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "from __future__ import annotations\r\n\r\nimport csv\r\nimport datetime\r\nimport email.utils\r\nimport hashlib\r\nimport json\r\nimport math\r\nimport os\r\nimport random\r\nimport re\r\nimport secrets\r\nimport socket\r\nimport sqlite3\r\nimport ssl\r\nimport threading\r\nimport time\r\nimport unicodedata\r\nimport urllib.error\r\nimport urllib.parse\r\nimport urllib.request\r\nfrom collections import Counter\r\nfrom contextlib import contextmanager\r\nfrom pathlib import Path\r\nfrom typing import Any, Iterable\r\n\r\n",
+          "end_location": {
+            "column": 1,
+            "row": 32
+          },
+          "location": {
+            "column": 1,
+            "row": 5
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 5
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 5,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 26,
+      "row": 9
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\scripts\\prompt_studio_image_batch.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import math\nimport os\nimport stat\nimport threading\nfrom pathlib import Path\n\nimport prompt_studio_wd14\n\n",
+          "end_location": {
+            "column": 1,
+            "row": 12
+          },
+          "location": {
+            "column": 1,
+            "row": 3
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 3
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 3,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 2,
+      "row": 9
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\scripts\\prompt_studio_native.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "from prompt_studio_ui import (\n    _native_cache_fail,\n    apply_native_cache_context,\n    prepare_native_cache_processing,\n)\n\nfrom modules import scripts, shared\n\n\n",
+          "end_location": {
+            "column": 1,
+            "row": 12
+          },
+          "location": {
+            "column": 1,
+            "row": 3
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 3
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 3,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 82,
+      "row": 7
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\scripts\\prompt_studio_tagger_models.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import os\nimport threading\nfrom pathlib import Path, PurePosixPath\n\nfrom prompt_studio_wd14 import _forge_paths, _paired_model, discover_local_models\n\n",
+          "end_location": {
+            "column": 1,
+            "row": 10
+          },
+          "location": {
+            "column": 1,
+            "row": 3
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 3
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 3,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 2,
+      "row": 53
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\scripts\\prompt_studio_ui.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "from __future__ import annotations\r\n\r\nimport hashlib\r\nimport html\r\nimport ipaddress\r\nimport itertools\r\nimport json\r\nimport logging\r\nimport random\r\nimport re\r\nimport shlex\r\nimport threading\r\nimport time\r\nimport uuid\r\nfrom collections import Counter\r\nfrom pathlib import Path\r\nfrom typing import Any, Iterable\r\n\r\nimport gradio as gr\r\nfrom prompt_studio_core import (\r\n    DEFAULT_WILDCARDS,\r\n    MODEL_PRESET_FORMATS,\r\n    MODEL_PRESET_GUIDANCE,\r\n    PRESETS,\r\n    PROCESSED_DB_PATH,\r\n    PROMPT_RULE_DEFAULTS,\r\n    PROVIDER_PROFILES,\r\n    CredentialStore,\r\n    LLMRequestError,\r\n    StudioDB,\r\n    _cosine,\r\n    _tokens,\r\n    build_operation_instruction,\r\n    build_system_prompt,\r\n    build_user_message,\r\n    call_llm,\r\n    canonicalize_booru_tags,\r\n    discover_provider_models,\r\n    discover_ranbooru_cache,  # noqa: F401 - dynamically resolved for optional tag canonicalization\r\n    get_provider_profile,\r\n    is_sfw_output,\r\n    load_ranbooru_cache,\r\n    normalize_sampling,\r\n    process_tags,\r\n    prompt_constraint_conflicts,  # noqa: F401 - dynamically resolved for optional constraint checks\r\n    prompt_constraint_violations,  # noqa: F401 - dynamically resolved for optional constraint checks\r\n    prompt_rule,\r\n    regional_format,\r\n    remove_prompt_overlap,\r\n    set_prompt_rule_overrides,\r\n    validate_endpoint,\r\n)\r\nfrom prompt_studio_diversity import (\r\n    CONCEPT_ALIASES as _DIVERSITY_CONCEPT_ALIASES,\r\n)\r\nfrom prompt_studio_diversity import (\r\n    SKELETON_WORDS as _DIVERSITY_SKELETON_WORDS,\r\n)\r\nfrom prompt_studio_diversity import (\r\n    STOP_TOKENS as _DIVERSITY_STOP_TOKENS,\r\n)\r\nfrom prompt_studio_diversity import (\r\n    diversity_report,\r\n    format_report,\r\n)\r\nfrom prompt_studio_diversity import (\r\n    duplicate_clusters as _duplicate_clusters,\r\n)\r\nfrom prompt_studio_generation import (\r\n    CandidateQualityError,  # noqa: F401 - resolved dynamically by optional quality checks\r\n)\r\nfrom prompt_studio_generation import (\r\n    run_llm_generation as _run_llm_generation_impl,\r\n)\r\nfrom prompt_studio_image_batch import ImageBatchJob\r\nfrom prompt_studio_lexicon_sampling import (\r\n    sample_references as _sample_lexicon_references,\r\n)\r\nfrom prompt_studio_lexicon_sampling import sample_terms as _sample_lexicon_terms_impl\r\nfrom prompt_studio_native_cache import extract_claim as _native_cache_extract_claim_impl\r\nfrom prompt_studio_native_cache import merge_prompt as _native_cache_merge_prompt_impl\r\nfrom prompt_studio_native_cache import validate_slot as _native_cache_slot_impl\r\nfrom prompt_studio_tagger_models import (\r\n    MODEL_CATALOG,\r\n    download_links,\r\n    download_model,\r\n    model_directory,\r\n)\r\nfrom prompt_studio_wd14 import (\r\n    discover_local_models,\r\n    interrogate_image_detailed,\r\n    unload_local_model,\r\n)\r\nfrom starlette.requests import Request\r\n\r\n",
+          "end_location": {
+            "column": 1,
+            "row": 56
+          },
+          "location": {
+            "column": 1,
+            "row": 1
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 1
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 1,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 43,
+      "row": 6944
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\scripts\\prompt_studio_ui.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "        from secrets import compare_digest\r\n\r\n        from fastapi import Depends, HTTPException\r\n        from fastapi.security import HTTPBasic\r\n\r\n        from modules import shared\r\n",
+          "end_location": {
+            "column": 1,
+            "row": 6945
+          },
+          "location": {
+            "column": 1,
+            "row": 6941
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 9,
+      "row": 6941
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 6941,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 35,
+      "row": 13
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\scripts\\prompt_studio_wd14.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import csv\nimport importlib\nimport json\nimport logging\nimport math\nimport os\nimport re\nimport sys\nimport threading\nfrom contextlib import nullcontext\nfrom pathlib import Path\n\n\n",
+          "end_location": {
+            "column": 1,
+            "row": 16
+          },
+          "location": {
+            "column": 1,
+            "row": 3
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 3
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 3,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 25,
+      "row": 5
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tests\\test_booru_vocabulary.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import sys\nimport tempfile\nimport unittest\nfrom pathlib import Path\n\n",
+          "end_location": {
+            "column": 1,
+            "row": 7
+          },
+          "location": {
+            "column": 1,
+            "row": 2
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 2
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 2,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 56,
+      "row": 13
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tests\\test_cache_management.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import ast\nimport tempfile\nimport threading\nimport unittest\nimport uuid\nfrom pathlib import Path\nfrom types import SimpleNamespace\nfrom unittest.mock import Mock\n\nfrom prompt_studio_core import build_user_message, normalize_sampling\nfrom prompt_studio_generation import run_llm_generation\nfrom test_queue_regressions import ROOT, StudioDB, ui_functions\n\n",
+          "end_location": {
+            "column": 1,
+            "row": 15
+          },
+          "location": {
+            "column": 1,
+            "row": 2
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 2
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 2,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 70,
+      "row": 10
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tests\\test_fixed_prompt_generation.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import json\r\nimport threading\r\nimport unittest\r\nfrom pathlib import Path\r\n\r\nimport test_generation_processing as generation_tests\r\nimport test_prompt_review_fixes as review_tests\r\nfrom prompt_studio_core import regional_format, remove_prompt_overlap\r\nfrom test_queue_regressions import ui_functions\r\n\r\n\r\n",
+          "end_location": {
+            "column": 1,
+            "row": 13
+          },
+          "location": {
+            "column": 1,
+            "row": 2
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 2
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 2,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 34,
+      "row": 6
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tests\\test_generation_quality_examples.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import json\nimport sys\nimport unittest\nfrom pathlib import Path\nfrom types import SimpleNamespace\n\n",
+          "end_location": {
+            "column": 1,
+            "row": 8
+          },
+          "location": {
+            "column": 1,
+            "row": 2
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 2
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 2,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 16,
+      "row": 5
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tests\\test_gradio_native_inputs_patch.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import importlib.util\r\nimport tempfile\r\nimport unittest\r\nfrom pathlib import Path\r\n\r\n",
+          "end_location": {
+            "column": 1,
+            "row": 7
+          },
+          "location": {
+            "column": 1,
+            "row": 2
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 2
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 2,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 2,
+      "row": 11
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tests\\test_layered_polish_profile.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import prompt_studio_core as core\r\nfrom prompt_studio_core import (\r\n    MODEL_PRESET_FORMATS,\r\n    MODEL_PRESET_GUIDANCE,\r\n    PRESETS,\r\n    build_operation_instruction,\r\n    build_system_prompt,\r\n    build_user_message,\r\n)\r\n\r\n",
+          "end_location": {
+            "column": 1,
+            "row": 14
+          },
+          "location": {
+            "column": 1,
+            "row": 8
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 8
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 8,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 32,
+      "row": 9
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tests\\test_llm_http_cancel.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import socket\nimport sys\nimport threading\nimport time\nimport unittest\nfrom http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\nfrom pathlib import Path\nfrom unittest.mock import patch\n\n",
+          "end_location": {
+            "column": 1,
+            "row": 11
+          },
+          "location": {
+            "column": 1,
+            "row": 2
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 2
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 2,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 34,
+      "row": 7
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tests\\test_model_aware_processing.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import json\nimport unittest\nfrom unittest.mock import patch\n\nimport prompt_studio_core as core\nimport test_prompt_review_fixes as review_helpers\n\n",
+          "end_location": {
+            "column": 1,
+            "row": 10
+          },
+          "location": {
+            "column": 1,
+            "row": 2
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 2
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 2,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 48,
+      "row": 8
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tests\\test_model_preset_selection.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import sys\r\nimport unittest\r\nfrom pathlib import Path\r\nfrom types import SimpleNamespace\r\nfrom unittest.mock import Mock\r\n\r\nfrom test_queue_regressions import ui_functions\r\n\r\n",
+          "end_location": {
+            "column": 1,
+            "row": 10
+          },
+          "location": {
+            "column": 1,
+            "row": 2
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 2
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 2,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 16,
+      "row": 9
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tests\\test_native_cache_storage.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import json\nimport sqlite3\nimport sys\nimport tempfile\nimport threading\nimport unittest\nfrom concurrent.futures import ThreadPoolExecutor\nfrom pathlib import Path\n\n",
+          "end_location": {
+            "column": 1,
+            "row": 11
+          },
+          "location": {
+            "column": 1,
+            "row": 2
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 2
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 2,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 2,
+      "row": 13
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tests\\test_prompt_contract.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import unittest\r\n\r\nfrom prompt_studio_core import (\r\n    MODEL_PRESET_FORMATS,\r\n    MODEL_PRESET_GUIDANCE,\r\n    OPERATION_INSTRUCTIONS,\r\n    PRESETS,\r\n    PROMPT_POLICY_V3,\r\n    build_operation_instruction,\r\n    build_system_prompt,\r\n)\r\nfrom test_queue_regressions import ROOT\r\n\r\n",
+          "end_location": {
+            "column": 1,
+            "row": 15
+          },
+          "location": {
+            "column": 1,
+            "row": 2
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 2
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 2,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 56,
+      "row": 34
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tests\\test_prompt_diversity.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import collections\nimport itertools\nimport random\nimport tempfile\nimport threading\nimport unittest\nimport uuid\nfrom collections.abc import Iterable\nfrom pathlib import Path\nfrom types import SimpleNamespace\n\nfrom prompt_studio_core import (\n    LLMRequestError,\n    _cosine,\n    _tokens,\n    build_operation_instruction,\n    build_system_prompt,\n    build_user_message,\n)\nfrom prompt_studio_diversity import (\n    CONCEPT_ALIASES,\n    SKELETON_WORDS,\n    STOP_TOKENS,\n)\nfrom prompt_studio_diversity import (\n    duplicate_clusters as _duplicate_clusters,\n)\nfrom prompt_studio_generation import run_llm_generation\nfrom prompt_studio_lexicon_sampling import sample_references, sample_terms\nfrom test_queue_regressions import StudioDB, ui_functions\n\n",
+          "end_location": {
+            "column": 1,
+            "row": 36
+          },
+          "location": {
+            "column": 1,
+            "row": 6
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 6
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 6,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 42,
+      "row": 15
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tests\\test_prompt_diversity_metrics.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import json\nimport tempfile\nimport unittest\nfrom io import StringIO\nfrom pathlib import Path\nfrom unittest.mock import patch\n\nimport prompt_studio_diversity as metrics\nfrom test_queue_regressions import ROOT, StudioDB\n\n\n",
+          "end_location": {
+            "column": 1,
+            "row": 18
+          },
+          "location": {
+            "column": 1,
+            "row": 6
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 6
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 6,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 16,
+      "row": 5
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tests\\test_prompt_finalization.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import json\nimport sys\nimport unittest\nfrom pathlib import Path\n\n",
+          "end_location": {
+            "column": 1,
+            "row": 7
+          },
+          "location": {
+            "column": 1,
+            "row": 2
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 2
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 2,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 48,
+      "row": 11
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tests\\test_prompt_finalization.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "from prompt_studio_core import (\n    canonicalize_booru_tags,\n    is_sfw_output,\n    process_tags,\n    regional_format,\n)\nfrom test_queue_regressions import ui_functions\n\n\n",
+          "end_location": {
+            "column": 1,
+            "row": 14
+          },
+          "location": {
+            "column": 1,
+            "row": 10
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 10
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 10,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 79,
+      "row": 8
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tests\\test_prompt_generation_quality.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import math\r\nimport re\r\nimport unittest\r\n\r\nfrom prompt_studio_core import build_system_prompt, canonicalize_booru_tags\r\nfrom prompt_studio_generation import CandidateQualityError, run_llm_generation\r\nfrom test_queue_regressions import ui_functions\r\n\r\n\r\n",
+          "end_location": {
+            "column": 1,
+            "row": 11
+          },
+          "location": {
+            "column": 1,
+            "row": 2
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 2
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 2,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 48,
+      "row": 21
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tests\\test_prompt_integrity_regressions.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "from prompt_studio_core import (\n    PRESETS,\n    build_operation_instruction,\n    build_system_prompt,\n    build_user_message,\n    canonicalize_booru_tags,\n    extract_technical_tokens,\n    is_sfw_output,\n    process_tags,\n    prompt_constraint_conflicts,\n    prompt_constraint_violations,\n    regional_format,\n)\nfrom prompt_studio_generation import CandidateQualityError, run_llm_generation\nfrom test_queue_regressions import ui_functions\n\n\n",
+          "end_location": {
+            "column": 1,
+            "row": 24
+          },
+          "location": {
+            "column": 1,
+            "row": 14
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 14
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 14,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 68,
+      "row": 16
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tests\\test_prompt_page.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import collections\nimport random\nimport tempfile\nimport threading\nimport unittest\nimport uuid\nfrom collections.abc import Iterable\nfrom pathlib import Path\nfrom types import SimpleNamespace\nfrom unittest.mock import Mock\n\nimport prompt_studio_core as core\nfrom prompt_studio_core import (\n    _cosine,\n    _tokens,\n    build_operation_instruction,\n    build_system_prompt,\n)\nfrom prompt_studio_diversity import diversity_report, format_report\nfrom test_queue_regressions import StudioDB, ui_functions\n\n",
+          "end_location": {
+            "column": 1,
+            "row": 18
+          },
+          "location": {
+            "column": 1,
+            "row": 2
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 2
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 2,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 79,
+      "row": 14
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tests\\test_prompt_review_fixes.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import json\r\nimport math\r\nimport unittest\r\nfrom types import SimpleNamespace\r\nfrom unittest.mock import Mock, patch\r\n\r\nfrom prompt_studio_core import (\r\n    MODEL_PRESET_FORMATS,\r\n    PRESETS,\r\n    build_operation_instruction,\r\n    build_system_prompt,\r\n    build_user_message,\r\n    is_sfw_output,\r\n    process_tags,\r\n    regional_format,\r\n)\r\nfrom prompt_studio_generation import CandidateQualityError, run_llm_generation\r\nfrom test_prompt_generation_quality import quality_api\r\nfrom test_queue_regressions import ui_functions\r\n\r\n",
+          "end_location": {
+            "column": 1,
+            "row": 17
+          },
+          "location": {
+            "column": 1,
+            "row": 2
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 2
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 2,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 58,
+      "row": 11
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tests\\test_queue_no_images.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import html\r\nimport json\r\nimport sqlite3\r\nimport tempfile\r\nimport unittest\r\nfrom contextlib import contextmanager\r\nfrom pathlib import Path\r\nfrom unittest.mock import Mock, patch\r\n\r\nfrom test_queue_regressions import StudioDB, ui_functions\r\n\r\n\r\n",
+          "end_location": {
+            "column": 1,
+            "row": 14
+          },
+          "location": {
+            "column": 1,
+            "row": 2
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 2
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 2,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 23,
+      "row": 16
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tests\\test_queue_regressions.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import ast\r\nimport hashlib\r\nimport json\r\nimport logging\r\nimport re\r\nimport sys\r\nimport tempfile\r\nimport threading\r\nimport time\r\nimport unittest\r\nimport uuid\r\nfrom pathlib import Path\r\nfrom types import ModuleType, SimpleNamespace\r\nfrom typing import Any\r\nfrom unittest.mock import Mock, patch\r\n\r\n",
+          "end_location": {
+            "column": 1,
+            "row": 18
+          },
+          "location": {
+            "column": 1,
+            "row": 2
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 2
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 2,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 82,
+      "row": 22
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tests\\test_queue_regressions.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "from prompt_studio_core import (\r\n    MODEL_PRESET_FORMATS,\r\n    StudioDB,\r\n    normalize_sampling,\r\n    prompt_rule,\r\n    remove_prompt_overlap,\r\n)\r\nfrom prompt_studio_native_cache import extract_claim, merge_prompt, validate_slot\r\n\r\n\r\n",
+          "end_location": {
+            "column": 1,
+            "row": 25
+          },
+          "location": {
+            "column": 1,
+            "row": 20
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 20
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 20,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 39,
+      "row": 7
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tests\\test_system_profile_routing.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import unittest\r\nfrom types import SimpleNamespace\r\nfrom unittest.mock import Mock\r\n\r\nfrom prompt_studio_core import PRESETS\r\nfrom test_queue_regressions import ui_functions\r\n\r\n\r\n",
+          "end_location": {
+            "column": 1,
+            "row": 10
+          },
+          "location": {
+            "column": 1,
+            "row": 2
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 2
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 2,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 2,
+      "row": 14
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tests\\test_system_prompt_contracts.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import prompt_studio_core\r\nfrom prompt_studio_core import (\r\n    MODEL_PRESET_GUIDANCE,\r\n    PRESETS,\r\n    PROMPT_POLICY_V3,\r\n    PROMPT_RULE_DEFAULTS,\r\n    build_operation_instruction,\r\n    build_system_prompt,\r\n    build_user_message,\r\n    prompt_rule,\r\n    set_prompt_rule_overrides,\r\n)\r\n\r\n\r\n",
+          "end_location": {
+            "column": 1,
+            "row": 17
+          },
+          "location": {
+            "column": 1,
+            "row": 9
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 9
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 9,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 64,
+      "row": 8
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tests\\test_ui_diversity_contract.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import ast\nimport tempfile\nimport unittest\nfrom collections import Counter\nfrom pathlib import Path\n\nfrom test_queue_regressions import ROOT, StudioDB, ui_functions\n\n",
+          "end_location": {
+            "column": 1,
+            "row": 11
+          },
+          "location": {
+            "column": 1,
+            "row": 2
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 2
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 2,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "S102",
+    "end_location": {
+      "column": 13,
+      "row": 321
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tests\\test_ui_settings_regressions.py",
+    "fix": null,
+    "location": {
+      "column": 9,
+      "row": 321
+    },
+    "message": "Use of `exec` detected",
+    "name": "exec-builtin",
+    "noqa_row": 321,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/exec-builtin"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 64,
+      "row": 10
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tests\\test_wd14_ui_regressions.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import tempfile\r\nimport unittest\r\nfrom pathlib import Path\r\nfrom types import SimpleNamespace\r\nfrom unittest.mock import Mock\r\n\r\nfrom PIL import Image\r\nfrom test_queue_regressions import ROOT, StudioDB, ui_functions\r\n\r\n\r\n",
+          "end_location": {
+            "column": 1,
+            "row": 13
+          },
+          "location": {
+            "column": 1,
+            "row": 2
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 2
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 2,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  },
+  {
+    "cell": null,
+    "code": "I001",
+    "end_location": {
+      "column": 25,
+      "row": 5
+    },
+    "filename": "E:\\sd-webui-forge-neo\\extensions\\sd-webui-llm-prompt-studio\\tools\\patch_gradio_native_inputs.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "import argparse\nimport hashlib\nimport sys\nfrom pathlib import Path\n\n",
+          "end_location": {
+            "column": 1,
+            "row": 8
+          },
+          "location": {
+            "column": 1,
+            "row": 2
+          }
+        }
+      ],
+      "message": "Organize imports"
+    },
+    "location": {
+      "column": 1,
+      "row": 2
+    },
+    "message": "Import block is un-sorted or un-formatted",
+    "name": "unsorted-imports",
+    "noqa_row": 2,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unsorted-imports"
+  }
+]

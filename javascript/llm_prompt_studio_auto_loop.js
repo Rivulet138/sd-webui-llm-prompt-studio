@@ -813,7 +813,12 @@
             template: normalizeChoiceValue(sharedConfig.template ?? componentValue(inlineId(slot, "template_choice"), "")),
             template_enabled: sharedConfig.templateEnabled === true,
         });
-        return String(data.prompt).trim();
+        const mode = normalizeChoiceValue(config.writeMode, "append_end");
+        const finalPrompt = String(data.final_prompt ?? data.prompt ?? "").trim();
+        if (config.destination !== "cache" && mode !== "replace" && typeof data.delta === "string") {
+            return data.delta.trim();
+        }
+        return finalPrompt;
     }
 
 
@@ -1469,6 +1474,7 @@
             run.promptEdited = false;
         }
         let injected = false;
+        let completed = false;
         try {
             renderInline(slot, "warning", "正在准备缓存生图", "准备后提交 Forge");
             await requestNativeCacheContext(config, run);
@@ -1483,6 +1489,7 @@
                 restoreNativeCacheClaim(run);
                 renderInline(slot, "success", "缓存 Prompt 已注入", "缓存游标已推进，Forge 正在处理");
             });
+            completed = true;
         } catch (error) {
             const message = String(error?.message || error);
             run.pendingNativeClick = false;
@@ -1505,8 +1512,13 @@
             run.busy = false;
             run.forgeStarted = false;
             run.forgeTaskId = "";
+            const rerunPendingNativeClick = completed
+                && !run.cancelled
+                && run.pendingNativeClick
+                && nativeCacheEnabled(slot);
             run.pendingNativeClick = false;
             finishLinkedRun(run);
+            if (rerunPendingNativeClick) void handleNativeGenerate(slot, generate);
         }
     }
 

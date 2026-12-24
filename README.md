@@ -82,7 +82,7 @@ txt2img 的「缓存处理」支持格式转换、润色、扩写、转换后润
 
 ## 词库与图片反推
 
-词库按 TXT、CSV、JSON、YAML 索引。修改文件后重新索引。词条可追加到固定 Prompt，也可用于批量配方。
+词库按 TXT、CSV、JSON、YAML 索引。Gradio 启动构建页面时自动完成索引，首次打开即可分类和搜索，使用已保存的词库目录。修改文件后点击“更新索引”。词条可追加到固定 Prompt，也可用于批量配方。
 
 本地反推模型需包含模型 `.onnx` 文件和标签映射文件：WD14 使用 `selected_tags.csv`，CL Tagger 使用 `tag_mapping.json`。
 

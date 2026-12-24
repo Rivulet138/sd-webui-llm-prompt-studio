@@ -65,6 +65,43 @@ class LiveModelSelectionTests(unittest.TestCase):
                     callback({**payload, **extra})
                     self.assertEqual(tuple(mock.call_args.args[index] for index in indexes), expected)
 
+    def test_inline_api_separates_clean_delta_from_final_prompt(self):
+        api, inline, _auto, _profiles, _selections = self.api()
+        fixed = "1girl, blue_eyes, <lora:foxStyle:0.8>"
+        inline.return_value = (fixed + ", reading, by_window", "system", "ok")
+        result = api._api_inline_generate({
+            "slot": "txt2img", "request": "read by a window", "source_tags": fixed,
+        })
+        self.assertEqual(result["fixed_prompt"], fixed)
+        self.assertEqual(result["prompt"], fixed + ", reading, by_window")
+        self.assertEqual(result["delta"], "reading, by_window")
+        self.assertEqual(result["final_prompt"], fixed + ", reading, by_window")
+
+    def test_inline_api_keeps_fixed_prompt_when_semantic_delta_is_empty(self):
+        api, inline, _auto, _profiles, _selections = self.api()
+        fixed = "1girl, blue_eyes, <lora:foxStyle:0.8>"
+        inline.return_value = ("", "system", "ok")
+        result = api._api_inline_generate({
+            "slot": "txt2img", "request": "show the character", "source_tags": fixed,
+        })
+        self.assertEqual(result["fixed_prompt"], fixed)
+        self.assertEqual(result["delta"], "")
+        self.assertEqual(result["final_prompt"], fixed)
+
+    def test_inline_api_does_not_lock_fixed_text_when_template_disables_preservation(self):
+        api, inline, _auto, _profiles, _selections = self.api()
+        api._api_inline_generate.__globals__["_template_preserves_fixed_prompt"] = lambda *_args: False
+        api._api_inline_generate.__globals__["_request_with_template"] = lambda request, *_args: request
+        inline.return_value = ("a red-haired girl reading", "system", "ok")
+        result = api._api_inline_generate({
+            "slot": "txt2img", "request": "a girl reading", "source_tags": "1girl, blue_eyes",
+            "template_enabled": True, "template": "custom:free",
+        })
+        self.assertEqual(result["fixed_prompt"], "")
+        self.assertEqual(result["delta"], "a red-haired girl reading")
+        self.assertEqual(result["prompt"], "a red-haired girl reading")
+        self.assertEqual(result["final_prompt"], "a red-haired girl reading")
+
     def test_invalid_combined_selection_is_reported(self):
         api, _, _, _, _ = self.api()
         with self.assertRaisesRegex(ValueError, "Unsupported prompt preset"):
