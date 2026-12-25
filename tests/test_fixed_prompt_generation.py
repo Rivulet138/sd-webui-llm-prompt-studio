@@ -48,12 +48,12 @@ class FixedPromptGenerationTests(unittest.TestCase):
         self.assertEqual(outputs[-1][6]["value"][0][2], self.expected())
         self.assertEqual(self.batch.raw_db.list_prompts()[0]["prompt"], self.expected())
 
-    def test_model_echo_of_fixed_natural_prompt_is_removed_before_composition(self):
+    def test_natural_model_result_is_used_as_the_complete_prompt(self):
         fixed = "A girl reading beside a window."
         delta = "She smiles in the soft daylight."
         self.batch.generate.return_value = (fixed + " " + delta, "system", "完成")
         outputs = self.generate(preset="Krea 2 Natural", base_prompt=fixed)
-        self.assertEqual(outputs[-1][6]["value"][0][2], fixed + "\n" + delta)
+        self.assertEqual(outputs[-1][6]["value"][0][2], fixed + " " + delta)
 
     def test_weighted_fixed_tag_alias_is_removed_before_composition(self):
         fixed = "(blue_eyes:1.35), 1girl"
@@ -67,9 +67,11 @@ class FixedPromptGenerationTests(unittest.TestCase):
         self.assertEqual(outputs[-1][6]["value"][0][2], self.expected())
         self.assertEqual(self.batch.raw_db.count_prompts(), 0)
 
-    def test_natural_prompt_keeps_fixed_text_with_newline_separator(self):
+    def test_natural_prompt_uses_the_model_complete_result_without_code_joining(self):
+        complete = "A girl with blue eyes reads beside a window in soft daylight."
+        self.batch.generate.return_value = (complete, "system", "完成")
         outputs = self.generate(preset="Krea 2 Natural", base_model="Krea 2")
-        self.assertEqual(outputs[-1][6]["value"][0][2], self.expected("\n"))
+        self.assertEqual(outputs[-1][6]["value"][0][2], complete)
 
     def test_finite_queue_and_preview_receive_exact_combined_prompt(self):
         generator = self.batch.api._batch_generate(**self.options, destination="queue")

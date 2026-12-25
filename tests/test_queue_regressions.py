@@ -34,14 +34,16 @@ def ui_functions(*names, constants=(), **context):
     """
     tree = ast.parse((ROOT / "scripts/prompt_studio_ui.py").read_text(encoding="utf-8"))
     wanted_constants = set(constants) | {
-        "INLINE_DELTA_DIRECTIVE", "_COMPLETE_PROMPT_CONTRACT", "_RUNTIME_PROMPTS",
+        "INLINE_DELTA_DIRECTIVE", "INLINE_FIXED_PROMPT_DIRECTIVE", "_COMPLETE_PROMPT_CONTRACT", "_RUNTIME_PROMPTS",
     }
     selected = []
     requested_names = set(names)
-    if "_api_inline_generate" in requested_names:
-        requested_names.update({"_template_preserves_fixed_prompt", "_compose_fixed_prompt"})
+    if "_api_inline_generate" in requested_names or "_batch_generate" in requested_names:
+        requested_names.update({"_template_preserves_fixed_prompt", "_compose_fixed_prompt",
+                                "_uses_llm_fixed_prompt_decision", "_processed_kind_for_preset"})
     if "_inline_generate" in requested_names:
-        requested_names.add("_compose_fixed_prompt")
+        requested_names.update({"_compose_fixed_prompt", "_uses_llm_fixed_prompt_decision",
+                                "_processed_kind_for_preset"})
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in requested_names:
             selected.append(node)
@@ -52,7 +54,8 @@ def ui_functions(*names, constants=(), **context):
     selected.sort(key=lambda node: (node.lineno, node.col_offset))
     namespace = dict(Any=Any, StudioDB=StudioDB, MODEL_PRESET_FORMATS=MODEL_PRESET_FORMATS, threading=threading, time=time, json=json, re=re,
                      hashlib=hashlib, uuid=uuid, prompt_rule=prompt_rule, remove_prompt_overlap=remove_prompt_overlap,
-                     LOGGER=logging.getLogger("queue-test"), MAX_SERVER_QUEUE_REQUESTS=5000)
+                     LOGGER=logging.getLogger("queue-test"), MAX_SERVER_QUEUE_REQUESTS=5000,
+                     _canonical_preset=lambda value: str(value or "").strip())
     namespace.update(context)
     exec(compile(ast.Module(body=selected, type_ignores=[]), str(ROOT / "scripts/prompt_studio_ui.py"), "exec"), namespace)  # noqa: S102 - loads selected repository functions into an isolated test namespace
     return SimpleNamespace(**namespace)

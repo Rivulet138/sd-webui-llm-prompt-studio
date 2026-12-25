@@ -25,7 +25,8 @@ def ui_api(**overrides):
     """Load the real UI boundary functions without importing Gradio or databases."""
     names = {"_coerce_bool", "_finalize_generated_prompt", "_prompt_quality_score",
              "_immutable_technical_tokens", "_strip_immutable_technical_tokens",
-             "_restore_immutable_technical_tokens", "_run_llm_generation", "_expand_or_polish", "_semantic_fixed_prompt_delta", "_compose_fixed_prompt"}
+             "_restore_immutable_technical_tokens", "_run_llm_generation", "_expand_or_polish", "_compose_fixed_prompt",
+             "_uses_llm_fixed_prompt_decision", "_processed_kind_for_preset"}
     namespace = dict(
         re=re, LOGGER=logging.getLogger(__name__), CandidateQualityError=CandidateQualityError,
         _canonical_preset=lambda value: str(value or "").strip(),
@@ -322,71 +323,56 @@ class UiGenerationIntegrityTests(unittest.TestCase):
         self.assertEqual(provider.call_count, 1)
 
 
-class SemanticFixedPromptDeltaTests(unittest.TestCase):
-    def semantic_delta(self, candidate, cleaned, fixed="blue eyes, <lora:Style:0.8>"):
-        calls = []
-
-        def provider(*args, **kwargs):
-            calls.append((args, kwargs))
-            return cleaned
-
+class NaturalFixedPromptDecisionTests(unittest.TestCase):
+    def test_natural_fixed_prompt_is_marked_for_single_llm_decision(self):
         api = ui_api(
-            call_llm=provider,
-            CREDENTIALS=SimpleNamespace(resolve=lambda *_args: "test-key"),
+            _processed_kind_for_preset=lambda preset: {
+                "Krea 2 Natural": "natural",
+                "Danbooru Tags": "tags",
+            }.get(preset, "tags"),
         )
-        delta, status = api._semantic_fixed_prompt_delta(
-            fixed, candidate, "Krea 2 Natural",
-            {"provider": "test", "endpoint": "http://localhost", "model": "fake",
-             "timeout": 10, "max_tokens": 256, "send_temperature": True},
-        )
-        return api, delta, status, calls
+        self.assertTrue(api._uses_llm_fixed_prompt_decision("Krea 2 Natural", "A girl with blue eyes."))
+        self.assertFalse(api._uses_llm_fixed_prompt_decision("Danbooru Tags", "1girl, blue_eyes"))
+        self.assertFalse(api._uses_llm_fixed_prompt_decision("Krea 2 Natural", ""))
 
-    def test_semantic_paraphrase_is_removed_by_the_model(self):
-        api, delta, status, calls = self.semantic_delta(
-            "eyes are blue while reading", "reading",
+    def test_natural_inline_generation_sends_fixed_prompt_to_llm_as_source_context(self):
+        generate = Mock(return_value=(
+            "Her eyes are blue while she reads beside a window.", "system", "ok",
+        ))
+        api = ui_functions(
+            "_inline_generate", "_immutable_technical_tokens",
+            "_restore_immutable_technical_tokens",
+            _generate=generate,
+            PRESETS=PRESETS,
+            _workflow_settings=lambda: {
+                "preset": "Krea 2 Natural", "base_model": "Krea 2",
+                "safety": "SFW", "system_override": "",
+            },
+            _save_workflow_values=Mock(),
+            _connection_settings=lambda: {
+                "provider": "fake", "endpoint": "local", "model": "fake",
+                "temperature": 0, "timeout": 30, "max_tokens": 512,
+                "send_temperature": False,
+            },
+            _resolve_preset_model=lambda preset, model: (preset, model),
+            _independent_creative_directive=lambda **kwargs: "",
+            _lexicon_recipe=lambda **kwargs: [],
         )
-        self.assertEqual(delta, "reading")
-        self.assertEqual(status, "")
-        self.assertEqual(len(calls), 1)
-        user_message = calls[0][0][5]
-        payload = json.loads(user_message.split("\n", 1)[1].rsplit("\n", 1)[0])
-        self.assertIn("eyes are blue while reading", payload["request"])
-        self.assertIn("blue eyes", payload["request"])
-        self.assertEqual(payload["protected_technical_tokens"], ["<lora:Style:0.8>"])
-        self.assertEqual(calls[0][1]["max_retries"], 0)
-        self.assertEqual(calls[0][0][6], 0.0)
-
-    def test_exact_repeated_words_are_removed_before_semantic_review(self):
-        api, delta, _status, calls = self.semantic_delta("blue eyes, reading", "reading")
-        self.assertEqual(delta, "reading")
-        self.assertEqual(len(calls), 1)
-        payload = json.loads(calls[0][0][5].split("\n", 1)[1].rsplit("\n", 1)[0])
-        self.assertNotIn("blue eyes, reading", payload["request"])
-        self.assertIn("CANDIDATE DELTA:\nreading", payload["request"])
-
-    def test_all_semantically_repeated_content_can_become_empty(self):
-        _api, delta, status, _calls = self.semantic_delta("eyes are blue", "")
-        self.assertEqual(delta, "")
-        self.assertEqual(status, "")
-
-    def test_correction_failure_keeps_candidate_and_reports_fallback(self):
-        api = ui_api(
-            call_llm=Mock(side_effect=RuntimeError("offline")),
-            CREDENTIALS=SimpleNamespace(resolve=lambda *_args: "test-key"),
+        api._inline_generate(
+            request="read beside a window",
+            source_tags="The girl has blue eyes.",
+            preset="Krea 2 Natural",
+            system_override="", base_model="Krea 2", safety="SFW",
+            nsfw_injection="", user_instruction="", remove_bad=False,
+            remove_terms="", shuffle=False, spaces=False, max_tags=0,
+            structured_mode="Plain Prompt", region_count=1, save_score=0,
+            cache_result=False,
         )
-        delta, status = api._semantic_fixed_prompt_delta(
-            "blue eyes", "eyes are blue while reading", "Krea 2 Natural",
-            {"provider": "test", "endpoint": "http://localhost", "model": "fake",
-             "timeout": 10, "max_tokens": 256, "send_temperature": True},
-        )
-        self.assertEqual(delta, "eyes are blue while reading")
-        self.assertIn("保留原始新增内容", status)
-
-    def test_correction_does_not_remove_new_action_or_lighting(self):
-        _api, delta, _status, _calls = self.semantic_delta(
-            "eyes are blue while reading in warm sunlight", "reading in warm sunlight",
-        )
-        self.assertEqual(delta, "reading in warm sunlight")
+        source = generate.call_args.args[1]
+        self.assertIn("FIXED PROMPT (SOURCE CONTEXT):\nThe girl has blue eyes.", source)
+        self.assertIn("INLINE VARIATION REQUEST:\nread beside a window", source)
+        self.assertFalse(generate.call_args.kwargs["inline_delta"])
+        self.assertIn("Return one complete, directly usable English image prompt", generate.call_args.args[29])
 
 
 

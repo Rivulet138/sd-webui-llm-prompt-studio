@@ -719,9 +719,11 @@
         return immutableTechnicalTokens(source).every((token) => target.includes(token));
     }
 
-    function composeInlinePrompt(base, generated, config) {
+    function composeInlinePrompt(base, generated, config, outputMode = "") {
         const mode = config.writeMode || "append_end";
-        const next = composePrompt(base, generated, mode, config.marker);
+        const next = outputMode === "replace"
+            ? String(generated || "").trim()
+            : composePrompt(base, generated, mode, config.marker);
         if (mode !== "replace" && !preservesImmutableTechnicalTokens(base, next)) {
             throw new Error("固定 Prompt 完整性校验失败，已拒绝写入 Forge");
         }
@@ -814,8 +816,10 @@
             template_enabled: sharedConfig.templateEnabled === true,
         });
         const mode = normalizeChoiceValue(config.writeMode, "append_end");
+        const outputMode = String(data.output_mode || "").trim();
+        run.inlineOutputMode = outputMode;
         const finalPrompt = String(data.final_prompt ?? data.prompt ?? "").trim();
-        if (config.destination !== "cache" && mode !== "replace" && typeof data.delta === "string") {
+        if (config.destination !== "cache" && mode !== "replace" && outputMode !== "replace" && typeof data.delta === "string") {
             return data.delta.trim();
         }
         return finalPrompt;
@@ -1663,7 +1667,7 @@
             if (promptValue(slot) !== original) {
                 throw new Error("正面 Prompt 已更改，结果未写入，请重试");
             }
-            const next = composeInlinePrompt(original, prompt, config);
+            const next = composeInlinePrompt(original, prompt, config, run.inlineOutputMode);
             setValue(`${slot}_prompt`, next);
             notifyPromptProgrammaticChange(slot, next);
             commitInlineCacheCursor(run);

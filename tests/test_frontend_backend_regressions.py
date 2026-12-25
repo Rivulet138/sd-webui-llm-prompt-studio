@@ -77,6 +77,21 @@ class LiveModelSelectionTests(unittest.TestCase):
         self.assertEqual(result["delta"], "reading, by_window")
         self.assertEqual(result["final_prompt"], fixed + ", reading, by_window")
 
+    def test_natural_inline_api_returns_complete_model_result_for_replacement(self):
+        api, inline, _auto, _profiles, _selections = self.api()
+        fixed = "The girl has blue eyes."
+        complete = "Her eyes are blue while she reads beside a window."
+        inline.return_value = (complete, "system", "ok")
+        result = api._api_inline_generate({
+            "slot": "txt2img", "request": "read beside a window",
+            "source_tags": fixed, "model_preset": "Krea 2 Natural",
+        })
+        self.assertEqual(result["fixed_prompt"], fixed)
+        self.assertIsNone(result["delta"])
+        self.assertEqual(result["prompt"], complete)
+        self.assertEqual(result["final_prompt"], complete)
+        self.assertEqual(result["output_mode"], "replace")
+
     def test_inline_api_keeps_fixed_prompt_when_semantic_delta_is_empty(self):
         api, inline, _auto, _profiles, _selections = self.api()
         fixed = "1girl, blue_eyes, <lora:foxStyle:0.8>"

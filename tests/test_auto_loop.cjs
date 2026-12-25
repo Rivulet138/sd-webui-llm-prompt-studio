@@ -231,6 +231,24 @@ test("inline composition consumes only the delta and keeps fixed prompt once", a
     assert.equal(prompt.value, fixed + ", reading, by_window");
 });
 
+test("natural-language complete results replace the fixed source in append mode", async () => {
+    const fixed = "The girl has blue eyes.";
+    const complete = "Her eyes are blue while she reads beside a window.";
+    const h = harness({ fetch: async () => response({
+        fixed_prompt: fixed,
+        delta: null,
+        prompt: complete,
+        final_prompt: complete,
+        output_mode: "replace",
+    }) });
+    valueControl(h, "txt2img_prompt", fixed);
+    const prompt = h.nodes.get("txt2img_prompt").children[0];
+    await h.window.llmPromptStudioAutoLoop.inlineOnce({
+        slot: "txt2img", request: "read beside a window", writeMode: "append_end",
+    });
+    assert.equal(prompt.value, complete);
+});
+
 test("inline replace and cache destinations consume the complete prompt", async () => {
     const fixed = "1girl, blue_eyes";
     const payload = { fixed_prompt: fixed, delta: "reading", prompt: fixed + ", reading", final_prompt: fixed + ", reading" };

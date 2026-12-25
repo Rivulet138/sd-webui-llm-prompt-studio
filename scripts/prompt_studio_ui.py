@@ -153,6 +153,11 @@ Vary only aspects explicitly open to variation in the user's request, without co
 When adding a key object or scene detail, state its useful placement and contact or support relation to the subject or setting. Check that additions do not conflict with the fixed prompt, action, scene geometry, scale, perspective or intentional visibility; omit optional details that would create an incoherent image.
 When FIXED PROMPT is empty, return one complete, directly usable English image prompt that follows the user's request.
 Either way: prompt text only — no title, explanation, analysis, alternatives or meta commentary."""
+INLINE_FIXED_PROMPT_DIRECTIVE = """FIXED PROMPT DECISION CONTRACT:
+Read FIXED PROMPT and INLINE VARIATION REQUEST together. The fixed prompt is source context supplied by the user. For natural-language details, decide in this single generation which details to retain, merge, rewrite or remove when they are duplicated, redundant or contradicted by the request. Do not mechanically copy the fixed prompt and do not mechanically append the request.
+Preserve technical tokens and explicitly protected trigger words exactly, including loader syntax such as <lora:...>. They may be kept in their original position or moved only when needed for a coherent final prompt, but never delete, translate or invent them.
+Return one complete, directly usable English image prompt. The returned prompt is the final result and must already include the fixed details that the model decided to retain. Do not return a delta, a diff, JSON, labels, explanation, alternatives or meta commentary.
+Keep only details supported by the fixed prompt or the variation request. Resolve natural-language repetition by editing the final prompt itself, not by describing the edit."""
 _COMPLETE_PROMPT_CONTRACT = (
     "Return one independently usable prompt for one image, not a checklist, storyboard or collage."
 )
@@ -2627,11 +2632,14 @@ def _batch_generate(
                     )
                 batch_directive = _independent_batch_directive(index, used_lenses, recipe=recipe)
                 generation_source = source
+                natural_fixed_prompt = _uses_llm_fixed_prompt_decision(preset, fixed_prompt)
                 if fixed_prompt:
+                    fixed_label = "FIXED PROMPT (SOURCE CONTEXT)" if natural_fixed_prompt else "FIXED PROMPT (IMMUTABLE)"
                     generation_source = (
-                        f"FIXED PROMPT (IMMUTABLE):\n{fixed_prompt}\n\nINLINE VARIATION REQUEST:\n{source}"
+                        f"{fixed_label}:\n{fixed_prompt}\n\nINLINE VARIATION REQUEST:\n{source}"
                     )
-                    batch_directive += "\n" + prompt_rule("inline", INLINE_DELTA_DIRECTIVE)
+                    contract = INLINE_FIXED_PROMPT_DIRECTIVE if natural_fixed_prompt else INLINE_DELTA_DIRECTIVE
+                    batch_directive += "\n" + contract
                 generated, _system, last_status = _generate(
                     generation_source, "", preset, system_override, base_model, safety, nsfw_injection, user_instruction,
                     provider, endpoint, model, api_key, temperature, timeout, max_tokens, send_temperature,
@@ -2644,10 +2652,11 @@ def _batch_generate(
                         "请根据原要求自由选择变化，不要把任何变化维度当作硬性模板。"
                         + ("已有主体/角色 Tag、LoRA、权重和明确属性是锁定内容；仅添加服务同一画面的必要细节，不必补齐道具、天气或空间层次。" if lock_known and str(base_prompt or "").strip() else "")
                     ),
-                    preserve_inference_settings=True, inline_delta=bool(fixed_prompt),
+                    preserve_inference_settings=True,
+                    inline_delta=bool(fixed_prompt) and not natural_fixed_prompt,
                 )
                 generated_delta = generated
-                if generated and fixed_prompt:
+                if generated and fixed_prompt and not natural_fixed_prompt:
                     generated_delta = remove_prompt_overlap(fixed_prompt, generated)
                     separator = ", " if preset in {
                         "Danbooru Tags", "Pony / Illustrious Tags", "NoobAI Tags", "Anima Tags", "Danbooru + Natural",
@@ -3277,6 +3286,11 @@ def _processed_kind_for_preset(preset: str) -> str:
     if preset == "Danbooru + Natural":
         return "mixed"
     return "tags"
+
+
+def _uses_llm_fixed_prompt_decision(preset: str, fixed_prompt: str) -> bool:
+    """Natural-language fixed prompts are resolved by the same LLM call that generates them."""
+    return bool(str(fixed_prompt or "").strip()) and _processed_kind_for_preset(preset) == "natural"
 
 
 def _system_prompt_editor_value(preset, override="", base_model="Pony / Illustrious"):
@@ -5013,7 +5027,7 @@ def _test_fallback_connection(provider, endpoint, model, api_key, temperature, t
 
 
 def _compose_fixed_prompt(fixed_prompt, generated, preset):
-    """Return a cleaned LLM delta and one canonical fixed-plus-delta prompt."""
+    """Compose tag-style fixed content with a model-generated delta."""
     fixed = str(fixed_prompt or "").strip()
     delta = remove_prompt_overlap(fixed, generated)
     separator = ", " if _canonical_preset(preset) in {
@@ -5021,67 +5035,6 @@ def _compose_fixed_prompt(fixed_prompt, generated, preset):
     } else "\n"
     prompt = fixed + (separator + delta if fixed and delta else delta)
     return delta, prompt
-
-
-def _semantic_fixed_prompt_delta(fixed_prompt, candidate, preset, connection, cancel_event=None):
-    """Ask the configured model to remove semantic restatements from an inline delta."""
-    fixed = str(fixed_prompt or "").strip()
-    raw_delta = remove_prompt_overlap(fixed, candidate)
-    if not fixed or not raw_delta:
-        return raw_delta, ""
-
-    tokens = _immutable_technical_tokens(fixed)
-    semantic_candidate = _strip_immutable_technical_tokens(raw_delta, tokens)
-    if not semantic_candidate:
-        return "", ""
-
-    system = """You edit image-generation prompt deltas.
-Compare the immutable fixed prompt with the candidate delta. Return only candidate details that add meaning not already expressed by the fixed prompt.
-Remove exact duplicates and semantic paraphrases, including repeated character identity, appearance, clothing, and fixed attributes.
-Keep genuinely new action, expression, setting, camera, composition, lighting, and atmosphere details when they do not conflict with the fixed prompt.
-Treat LoRA, loader syntax, and explicitly declared trigger tokens as technical controls. Do not rewrite or emit them. They are already preserved in the immutable fixed prompt.
-When unsure whether a detail is a duplicate, preserve it. Never rewrite, translate, or return the fixed prompt.
-Preserve the candidate's output format and syntax. Output format: {output_format}.
-Return only prompt text. If the candidate contains no genuinely new detail, return an empty response.""".format(
-        output_format=_canonical_preset(preset),
-    )
-    request = (
-        "FIXED PROMPT (IMMUTABLE):\n" + fixed
-        + "\n\nCANDIDATE DELTA:\n" + semantic_candidate
-    )
-    provider = _canonical_provider(connection.get("provider"))
-    endpoint = str(connection.get("endpoint") or "")
-    model = str(connection.get("model") or "")
-    try:
-        if cancel_event is not None and cancel_event.is_set():
-            raise LLMRequestError("LLM request cancelled", retryable=False)
-        api_key = CREDENTIALS.resolve("", provider, endpoint)
-        output = call_llm(
-            provider, endpoint, model, api_key, system,
-            build_user_message(request, technical_tokens=tokens),
-            0.0, int(connection.get("timeout") or 90),
-            max(128, min(int(connection.get("max_tokens") or 1024), 2048)),
-            _coerce_bool(connection.get("send_temperature"), True),
-            max_retries=0, cancel_event=cancel_event,
-            thinking_enabled=_coerce_bool(connection.get("thinking_enabled"), False),
-            thinking_budget=int(connection.get("thinking_budget") or 0),
-            reasoning_effort=str(connection.get("reasoning_effort") or ""),
-            top_p=connection.get("top_p"), top_k=connection.get("top_k"),
-            **_fallback_request_kwargs(connection),
-        )
-        cleaned = str(output or "").strip()
-        cleaned = re.sub(r"^```(?:text|plaintext)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE).strip()
-        cleaned = remove_prompt_overlap(fixed, cleaned)
-        return cleaned, ""
-    except LLMRequestError as error:
-        if str(error) == "LLM request cancelled":
-            raise
-        LOGGER.warning("固定 Prompt 语义去重失败，保留模型原始增量：%s", _safe_error(error))
-        return raw_delta, "；语义去重暂不可用，已保留原始新增内容"
-    except Exception as error:
-        LOGGER.warning("固定 Prompt 语义去重失败，保留模型原始增量：%s", _safe_error(error))
-        return raw_delta, "；语义去重暂不可用，已保留原始新增内容"
-
 
 def _inline_generate(
     request, source_tags, preset, system_override, base_model, safety, nsfw_injection, user_instruction,
@@ -5105,21 +5058,24 @@ def _inline_generate(
             "Choose a clear subject, action, setting, camera, lighting, and atmosphere; output only the prompt text."
         )
     lock_source = bool(current_prompt and preserve_fixed_prompt)
+    technical_tokens = []
+    natural_fixed_prompt = _uses_llm_fixed_prompt_decision(preset, current_prompt)
     inline_source = current_prompt
+    fixed_label = "FIXED PROMPT (SOURCE CONTEXT)" if natural_fixed_prompt else "FIXED PROMPT (IMMUTABLE)"
     if variation_request and lock_source:
         inline_source = (
-            f"FIXED PROMPT (IMMUTABLE):\n{current_prompt}\n\nINLINE VARIATION REQUEST:\n{variation_request}"
+            f"{fixed_label}:\n{current_prompt}\n\nINLINE VARIATION REQUEST:\n{variation_request}"
         )
     elif variation_request:
         inline_source = f"{current_prompt}\n\nUSER REQUEST:\n{variation_request}" if current_prompt else variation_request
     elif current_prompt and lock_source:
-        inline_source = f"FIXED PROMPT (IMMUTABLE):\n{current_prompt}"
+        inline_source = f"{fixed_label}:\n{current_prompt}"
     if current_prompt and lock_source:
         technical_tokens = _immutable_technical_tokens(current_prompt)
         inline_source += (
-            "\n\nTECHNICAL TOKENS (verbatim, excluded from semantic expansion): "
+            "\n\nTECHNICAL TOKENS (verbatim): "
             + ", ".join(technical_tokens)
-            + ". These tokens stay in the fixed prefix; do not repeat or replace them in the expansion."
+            + ". Preserve these tokens exactly in the final result and never generate replacements."
         )
     elif current_prompt:
         technical_tokens = _immutable_technical_tokens(current_prompt)
@@ -5132,26 +5088,24 @@ def _inline_generate(
     else:
         inline_source = f"USER REQUEST (FOLLOW STRICTLY):\n{inline_source}" if inline_source else ""
     generation_mode = "Plain Prompt" if lock_source else structured_mode
+    fixed_contract = INLINE_FIXED_PROMPT_DIRECTIVE if natural_fixed_prompt else INLINE_DELTA_DIRECTIVE
     generated, system, status = _generate(
         "", inline_source, preset, system_override, base_model, safety, nsfw_injection, user_instruction,
         connection["provider"], connection["endpoint"], connection["model"], "",
         connection["temperature"], connection["timeout"], connection["max_tokens"], connection["send_temperature"],
         remove_bad, remove_terms, shuffle, spaces, max_tags,
         generation_mode, region_count, save_score, cache_result and not lock_source, "", "", False, cancel_event,
-        (prompt_rule("inline", INLINE_DELTA_DIRECTIVE) + "\n\n" if lock_source else "")
+        (prompt_rule("inline_fixed" if natural_fixed_prompt else "inline", fixed_contract) + "\n\n" if lock_source else "")
         + _independent_creative_directive(recipe=_lexicon_recipe(source=inline_source)),
-        connection_settings=connection, preserve_inference_settings=True, inline_delta=lock_source,
+        connection_settings=connection, preserve_inference_settings=True,
+        inline_delta=lock_source and not natural_fixed_prompt,
     )
-    semantic_status = ""
-    semantic_reviewer = globals().get("_semantic_fixed_prompt_delta")
-    if generated and lock_source and callable(semantic_reviewer):
-        generated, semantic_status = semantic_reviewer(
-            current_prompt, generated, preset, connection, cancel_event,
-        )
-        if semantic_status:
-            status += semantic_status
+    if generated and natural_fixed_prompt and technical_tokens:
+        # Technical controls are the one deterministic safety boundary. Natural
+        # language overlap and wording remain entirely under the model's decision.
+        generated = _restore_immutable_technical_tokens(generated, technical_tokens)
     if generated and lock_source and cache_result:
-        _delta, cached_prompt = _compose_fixed_prompt(current_prompt, generated, preset)
+        cached_prompt = generated if natural_fixed_prompt else _compose_fixed_prompt(current_prompt, generated, preset)[1]
         if structured_mode not in {"Plain Prompt", "普通提示词"}:
             cached_prompt = regional_format(cached_prompt, structured_mode, int(region_count or 1))
         try:
@@ -6617,14 +6571,23 @@ def _api_inline_generate(payload: dict[str, Any]):
     fixed_prompt = source_prompt if preserve_fixed_prompt else ""
     if not generated and not fixed_prompt:
         raise ValueError(status)
-    delta, prompt = _compose_fixed_prompt(fixed_prompt, generated, preset)
+    natural_fixed_prompt = _uses_llm_fixed_prompt_decision(preset, fixed_prompt)
+    if natural_fixed_prompt:
+        # The natural-language model has already judged, merged and rewritten the
+        # fixed source. Keep the original fixed prompt for traceability, while
+        # exposing the model result as the complete prompt for the browser.
+        delta, prompt, output_mode = None, (generated or fixed_prompt).strip(), "replace"
+    else:
+        delta, prompt = _compose_fixed_prompt(fixed_prompt, generated, preset)
+        output_mode = "delta" if fixed_prompt else "replace"
     if fixed_prompt and workflow["structured_mode"] not in {"Plain Prompt", "普通提示词"}:
         prompt = regional_format(prompt, workflow["structured_mode"], int(workflow["region_count"] or 1))
     return {
-        "prompt": generated,
+        "prompt": prompt if natural_fixed_prompt else generated,
         "delta": delta,
         "final_prompt": prompt,
         "fixed_prompt": fixed_prompt,
+        "output_mode": output_mode,
         "system_prompt": system,
         "status": status,
     }
