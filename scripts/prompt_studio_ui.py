@@ -32,20 +32,13 @@ from prompt_studio_generation import (
 from prompt_studio_native_cache import extract_claim as _native_cache_extract_claim_impl
 from prompt_studio_native_cache import merge_prompt as _native_cache_merge_prompt_impl
 from prompt_studio_native_cache import validate_slot as _native_cache_slot_impl
-from prompt_studio_diversity import (
-    CONCEPT_ALIASES as _DIVERSITY_CONCEPT_ALIASES,
-    SKELETON_WORDS as _DIVERSITY_SKELETON_WORDS,
-    STOP_TOKENS as _DIVERSITY_STOP_TOKENS,
-    duplicate_clusters as _duplicate_clusters,
-)
-
 from prompt_studio_core import (
     PROMPT_RULE_DEFAULTS, prompt_rule, set_prompt_rule_overrides,
     MODEL_PRESET_FORMATS, MODEL_PRESET_GUIDANCE, DEFAULT_WILDCARDS, PRESETS, PROCESSED_DB_PATH, PROVIDER_PROFILES, CredentialStore, StudioDB,
     build_system_prompt, build_user_message, build_operation_instruction, call_llm, get_provider_profile, is_sfw_output,
     LLMRequestError, discover_provider_models,
     discover_ranbooru_cache, load_ranbooru_cache, process_tags, canonicalize_booru_tags,  # noqa: F401 - dynamically resolved for optional tag canonicalization
-    regional_format, validate_endpoint, normalize_sampling, _cosine, _tokens, remove_prompt_overlap,
+    regional_format, validate_endpoint, normalize_sampling, remove_prompt_overlap,
     prompt_constraint_conflicts,  # noqa: F401 - dynamically resolved for optional constraint checks
     prompt_constraint_violations,  # noqa: F401 - dynamically resolved for optional constraint checks
 )
@@ -185,25 +178,10 @@ _RUNTIME_PROMPTS = {
         "octane, or any artist or studio name): they compete with the "
         "checkpoint instead of describing the picture."
     ),
-    "coverage.generate": (
-        "Optional coverage context already used in this batch: {terms}. "
-        "Avoid repeating these concepts only where the request allows variation."
-    ),
-    "coverage.process": (
-        "COVERAGE SO FAR in this batch: {terms}. "
-        "Use it only as context; vary only dimensions explicitly left open by the user. "
-        "Do not change fixed facts or add unrelated details to avoid repetition."
-    ),
     "batch.process": (
         "Preserve the core subject identity and all explicit user constraints. Vary only the dimensions named by the batch directive "
         "(for example action, prop, scene, camera, or lighting); keep unlisted dimensions stable. Every item must be independently "
         "usable as a complete prompt and must not mention the batch or previous items."
-    ),
-    "retry.generate.diversity": (
-        "DIVERSITY RETRY: the previous candidate repeated content that an earlier item of "
-        "this batch already used. Keep the subject, identity and every explicit constraint, "
-        "and vary only dimensions the request explicitly leaves open. "
-        "Recipe hints and variation lenses remain optional; do not invent unrelated details or change fixed facts for variety."
     ),
     "retry.generate.quality": (
         "QUALITY RETRY: the previous result violated the selected output contract. "
@@ -214,12 +192,6 @@ _RUNTIME_PROMPTS = {
         "Return only the expansion; fixed technical tokens stay in the source prefix and must not be repeated."
     ),
     "retry.generate.response": "RESPONSE RETRY: the previous provider response reached its output limit without assistant text; return one concise result directly and do not spend output on analysis or reasoning.",
-    "retry.process.diversity": (
-        "DIVERSITY RETRY {attempt}: the earlier candidate repeated content that "
-        "an item of this batch already used. Vary only dimensions the request explicitly "
-        "leaves open; preserve all fixed facts and do not add unrelated objects, settings or weather. "
-        "Follow the required output contract and return exactly one result."
-    ),
     "retry.process.quality": (
         "QUALITY RETRY {attempt}: the previous result violated the output contract "
         "or dropped a fixed technical token. Return exactly one valid result and preserve each "
@@ -243,12 +215,10 @@ _PROMPT_RULE_CHOICES = [
     ("保真规则", "faithful_edit"), ("SFW", "safety.SFW"), ("NSFW", "safety.NSFW"),
     ("追加生成", "inline"),
     ("批量生成", "batch"), ("批量追加", "inline_batch"), ("批量处理", "batch.process"),
-    ("词库配方", "recipe"), ("生成去重", "coverage.generate"), ("处理去重", "coverage.process"),
-    ("生成重试 · 重复", "retry.generate.diversity"),
+    ("词库配方", "recipe"),
     ("生成重试 · 格式", "retry.generate.quality"),
     ("生成重试 · 响应", "retry.generate.response"),
     ("追加重试 · 格式", "retry.inline.quality"),
-    ("处理重试 · 重复", "retry.process.diversity"),
     ("处理重试 · 格式", "retry.process.quality"),
     ("处理重试 · 响应", "retry.process.response"),
 ]
@@ -437,40 +407,14 @@ _VARIATION_DIMENSIONS = (
     "silhouette and movement direction",
 )
 _MIN_INDEPENDENT_BATCH_TEMPERATURE = 1.25
-_MAX_DIVERSITY_RETRIES = 3
 _MAX_RESPONSE_RETRIES = 1
-_DIVERSITY_MEMORY_SIZE = 64
-_DIVERSITY_REFERENCE_LIMIT = 10
-_DIVERSITY_LEDGER_LIMIT = 18
-# Shared subject and format vocabulary, concept aliases and stop words live in
-# prompt_studio_diversity: the runtime duplicate gate and the measurement report
-# import the same tables, so "gate passes" and "report looks good" cannot drift
-# apart. Only the tokenisation of the skeleton string happens here.
-_DIVERSITY_SKELETON_TOKENS = frozenset(
-    token for token in re.split(r"[^a-z0-9_]+", _DIVERSITY_SKELETON_WORDS.lower()) if token
-)
-# Content-only similarity ceiling. Calibrated on the stored 312-prompt batch:
-# content cosine (skeleton removed) is 0.28 on average and 0.45 at p90, while the
-# worst match against the previous ten items averages 0.46, so 0.55 retries only
-# clearly repetitive items instead of the whole batch.
-_MAX_CONTENT_SIMILARITY = 0.55
 _DIVERSITY_SETTINGS_KEY = "prompt_diversity_v1"
-_DIVERSITY_MEMORY_SETTING = "prompt_diversity_memory_v1"
 _SYSTEM_PROMPT_PROFILES_SETTING = "prompt_system_profiles_v1"
 _DIVERSITY_SETTINGS_DEFAULTS = {
     "recipe_enabled": False,
     "recipe_dimensions": 3,
-    "retry_limit": 1,
-    "similarity_threshold": _MAX_CONTENT_SIMILARITY,
-    "memory_enabled": True,
-    "memory_sources": 6,
-    "memory_per_source": 16,
     "batch_temperature_floor": False,
-    "source_fold_duplicates": False,
 }
-_RECENT_BATCH_OUTPUTS: dict[str, list[str]] = {}
-_RECENT_BATCH_OUTPUTS_LOCK = threading.Lock()
-_BATCH_CONTEXT = threading.local()
 _INSPIRATION_TOPIC_POOL = (
     "日常生活", "校园时光", "节庆活动", "奇幻冒险", "科幻探索", "自然观察",
     "室内静物", "城市夜景", "旅行见闻", "运动瞬间", "职业场景", "传统文化",
@@ -530,7 +474,7 @@ def _independent_batch_directive(
     sequence: int = 0, used_lenses: set[str] | None = None,
     recipe: Iterable[tuple[str, str, str]] | None = None,
 ) -> str:
-    """Create a compact directive; batch memory, underused lenses and a sampled recipe drive diversity."""
+    """Create a compact directive from request-local variation lenses and recipe hints."""
     lenses = _choose_variation_lenses(used_lenses, count=2)
     nonce = uuid.uuid4().hex[:12]
     return prompt_rule("batch", _RUNTIME_PROMPTS["batch"], lenses=", ".join(lenses), nonce=nonce) + _recipe_directive_block(recipe)
@@ -546,77 +490,6 @@ def _independent_creative_directive(
     return prompt_rule("inline_batch", _RUNTIME_PROMPTS["inline_batch"], lenses=", ".join(lenses), nonce=nonce) + _recipe_directive_block(recipe)
 
 
-def _distinctive_tokens(text: str, stable_source: str = "") -> set[str]:
-    """Return content-bearing tokens, excluding the fixed subject and boilerplate."""
-    stable = _canonical_diversity_tokens(stable_source)
-    tokens = _canonical_diversity_tokens(text) - stable
-    return {
-        token for token in tokens
-        if token not in _DIVERSITY_STOP_TOKENS and (len(token) >= 3 or "_" in token)
-    }
-
-
-def _canonical_diversity_tokens(text: str):
-    tokens = _tokens(text)
-    normalized = Counter()
-    for token, count in tokens.items():
-        normalized[_DIVERSITY_CONCEPT_ALIASES.get(token, token)] += count
-    return normalized
-
-
-def _is_diversity_duplicate(left: str, right: str, stable_source: str = "", threshold: float | None = None) -> bool:
-    """True when two prompts describe the same content once the shared skeleton is gone.
-
-    Near-copies, and long prompts that only reword the same place, prop, action and
-    palette, land above the content threshold; prompts that genuinely change one of
-    those dimensions do not. The previous token-overlap clause is gone because the
-    subject skeleton made it fire on every observed pair.
-    """
-    if not str(left or "").strip() or not str(right or "").strip():
-        return False
-    limit = _MAX_CONTENT_SIMILARITY if threshold is None else float(threshold)
-    return _content_similarity(left, right, stable_source) >= limit
-
-
-def _diversity_exclusion_terms_from_outputs(
-    outputs: list[str], source: str = "", limit: int = _DIVERSITY_LEDGER_LIMIT,
-) -> list[str]:
-    """Build a compact ledger of concepts repeatedly used by earlier outputs."""
-    counts: Counter[str] = Counter()
-    for output in outputs:
-        counts.update(_distinctive_tokens(str(output or ""), source))
-    return [
-        token for token, count in counts.most_common()
-        if count >= 2
-    ][:max(1, int(limit or 1))]
-
-
-def _remember_diverse_output(source: str, prompt: str, force: bool = False) -> bool:
-    """Record an accepted output so later items in the run can differ from it."""
-    text = str(prompt or "").strip()
-    if not text:
-        return False
-    _load_diversity_memory()
-    key = _diversity_memory_key(source)
-    with _RECENT_BATCH_OUTPUTS_LOCK:
-        previous = _RECENT_BATCH_OUTPUTS.setdefault(key, [])
-        duplicate = any(_is_diversity_duplicate(text, item, source) for item in previous)
-        if not duplicate or force:
-            previous.append(text)
-            del previous[:-_DIVERSITY_MEMORY_SIZE]
-    if not duplicate or force:
-        _diversity_memory_touch(key)
-        _persist_diversity_memory()
-    return not duplicate
-
-
-def _recent_diverse_outputs(source: str, limit: int = _DIVERSITY_REFERENCE_LIMIT) -> list[str]:
-    _load_diversity_memory()
-    key = _diversity_memory_key(source)
-    with _RECENT_BATCH_OUTPUTS_LOCK:
-        return list(_RECENT_BATCH_OUTPUTS.get(key, [])[-max(1, int(limit or 1)):])
-
-
 def _diversity_int(value: Any, default: int, lower: int, upper: int) -> int:
     try:
         parsed = int(float(value))
@@ -625,23 +498,8 @@ def _diversity_int(value: Any, default: int, lower: int, upper: int) -> int:
     return max(lower, min(parsed, upper))
 
 
-def _diversity_float(value: Any, default: float, lower: float, upper: float) -> float:
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError):
-        parsed = default
-    if parsed != parsed:  # NaN
-        parsed = default
-    return max(lower, min(parsed, upper))
-
-
 def _diversity_settings() -> dict[str, Any]:
-    """Return the diversity layer settings, tolerant of a missing or corrupt store.
-
-    Every switch lives in one settings record (prompt_diversity_v1) so the layer
-    can be tuned or disabled without touching call sites; unknown or malformed
-    values fall back to the conservative defaults above.
-    """
+    """Return the retained batch recipe settings, tolerating old stored values."""
     stored: Any = {}
     try:
         stored = DB.get_setting(_DIVERSITY_SETTINGS_KEY, {}) or {}
@@ -653,37 +511,18 @@ def _diversity_settings() -> dict[str, Any]:
     return {
         "recipe_enabled": _coerce_bool(merged.get("recipe_enabled"), False),
         "recipe_dimensions": _diversity_int(merged.get("recipe_dimensions"), 3, 1, 6),
-        "retry_limit": _diversity_int(merged.get("retry_limit"), 1, 0, _MAX_DIVERSITY_RETRIES),
-        "similarity_threshold": _diversity_float(
-            merged.get("similarity_threshold"), _MAX_CONTENT_SIMILARITY, 0.2, 0.95),
-        "memory_enabled": _coerce_bool(merged.get("memory_enabled"), True),
-        "memory_sources": _diversity_int(merged.get("memory_sources"), 6, 1, 32),
-        "memory_per_source": _diversity_int(
-            merged.get("memory_per_source"), 16, 1, _DIVERSITY_MEMORY_SIZE),
         "batch_temperature_floor": _coerce_bool(merged.get("batch_temperature_floor"), False),
-        "source_fold_duplicates": _coerce_bool(merged.get("source_fold_duplicates"), False),
     }
 
 
 # Control order of the prompt page (kept in one place so save/reset stay aligned).
-_DIVERSITY_CONTROL_KEYS = (
-    "recipe_enabled", "recipe_dimensions", "retry_limit", "similarity_threshold",
-    "memory_enabled", "batch_temperature_floor", "source_fold_duplicates",
-)
-def _save_diversity_settings(
-    recipe_enabled, recipe_dimensions, retry_limit, similarity_threshold,
-    memory_enabled, batch_temperature_floor, source_fold_duplicates,
-) -> str:
+_DIVERSITY_CONTROL_KEYS = ("recipe_enabled", "recipe_dimensions", "batch_temperature_floor")
+def _save_diversity_settings(recipe_enabled, recipe_dimensions, batch_temperature_floor) -> str:
     """Persist the prompt-page controls; every value is clamped again on read."""
     payload = {
         "recipe_enabled": _coerce_bool(recipe_enabled, False),
         "recipe_dimensions": _diversity_int(recipe_dimensions, 3, 1, 6),
-        "retry_limit": _diversity_int(retry_limit, 1, 0, _MAX_DIVERSITY_RETRIES),
-        "similarity_threshold": _diversity_float(
-            similarity_threshold, _MAX_CONTENT_SIMILARITY, 0.2, 0.95),
-        "memory_enabled": _coerce_bool(memory_enabled, True),
         "batch_temperature_floor": _coerce_bool(batch_temperature_floor, False),
-        "source_fold_duplicates": _coerce_bool(source_fold_duplicates, False),
     }
     try:
         DB.set_setting(_DIVERSITY_SETTINGS_KEY, payload)
@@ -693,15 +532,9 @@ def _save_diversity_settings(
     summary = (
         ("配方开" if payload["recipe_enabled"] else "配方关")
         + f"，维度 {payload['recipe_dimensions']}"
-        + f"，重试 {payload['retry_limit']}"
-        + f"，阈值 {payload['similarity_threshold']:.2f}"
     )
-    if payload["memory_enabled"]:
-        summary += "，记忆开"
     if payload["batch_temperature_floor"]:
         summary += "，温度下限开"
-    if payload["source_fold_duplicates"]:
-        summary += "，自动折叠重复输入"
     return f"已保存：{summary}。下一次生成生效。"
 
 
@@ -789,103 +622,13 @@ def _prompt_preview_text() -> str:
         return f"预览失败：{_safe_error(error)}"
 
 
-def _content_similarity(left: str, right: str, stable_source: str = "") -> float:
-    """Cosine over content tokens only; the shared subject/format skeleton is removed."""
-    left_tokens = _canonical_diversity_tokens(str(left or ""))
-    right_tokens = _canonical_diversity_tokens(str(right or ""))
-    stable = _canonical_diversity_tokens(stable_source)
-    left_tokens = left_tokens - stable
-    right_tokens = right_tokens - stable
-    for token in _DIVERSITY_SKELETON_TOKENS:
-        left_tokens.pop(token, None)
-        right_tokens.pop(token, None)
-    if not left_tokens or not right_tokens:
-        return 0.0
-    return _cosine(left_tokens, right_tokens)
-
-
-def _worst_content_similarity(candidate: str, context: Iterable[str], stable_source: str = "") -> float:
-    """Highest content overlap between the candidate and a batch's earlier outputs."""
-    worst = 0.0
-    for item in context or ():
-        text = str(item or "").strip()
-        if not text:
-            continue
-        worst = max(worst, _content_similarity(candidate, text, stable_source))
-    return worst
-
-
-_DIVERSITY_MEMORY_LOCK = threading.Lock()
-_DIVERSITY_MEMORY_LOADED = False
-_DIVERSITY_MEMORY_TOUCHED: list[str] = []
+# One lexicon category family per visual dimension. Clothing, hair, eyes and
+# other identity categories stay out on purpose: the plugin already treats a
+# fixed subject and its attributes as locked, so a recipe must never rewrite them.
 _RECIPE_USED_TERMS_LOCK = threading.Lock()
 _RECIPE_USED_TERMS: set[str] = set()
 _RECIPE_USED_TERMS_LIMIT = 800
 
-
-def _diversity_memory_key(source: str) -> str:
-    return hashlib.sha256(str(source or "").strip().encode("utf-8")).hexdigest()
-
-
-def _load_diversity_memory() -> None:
-    """Restore the persisted cross-process memory once per process."""
-    global _DIVERSITY_MEMORY_LOADED
-    with _DIVERSITY_MEMORY_LOCK:
-        if _DIVERSITY_MEMORY_LOADED:
-            return
-        # Mark first: a failing store must not retry on every generated prompt.
-        _DIVERSITY_MEMORY_LOADED = True
-        try:
-            stored = DB.get_setting(_DIVERSITY_MEMORY_SETTING, {}) or {}
-        except Exception:
-            LOGGER.exception("读取多样性记忆失败")
-            return
-    if not isinstance(stored, dict):
-        return
-    with _RECENT_BATCH_OUTPUTS_LOCK:
-        for key, values in stored.items():
-            if not isinstance(values, list) or key in _RECENT_BATCH_OUTPUTS:
-                continue
-            cleaned = [str(value).strip()[:600] for value in values if str(value).strip()]
-            if cleaned:
-                _RECENT_BATCH_OUTPUTS[str(key)] = cleaned[-_DIVERSITY_MEMORY_SIZE:]
-
-
-def _diversity_memory_touch(key: str) -> None:
-    with _DIVERSITY_MEMORY_LOCK:
-        if key in _DIVERSITY_MEMORY_TOUCHED:
-            _DIVERSITY_MEMORY_TOUCHED.remove(key)
-        _DIVERSITY_MEMORY_TOUCHED.insert(0, key)
-        del _DIVERSITY_MEMORY_TOUCHED[32:]
-
-
-def _persist_diversity_memory() -> None:
-    """Write the bounded recent-output memory back; never fatal for generation."""
-    settings = _diversity_settings()
-    if not settings["memory_enabled"]:
-        return
-    sources = int(settings["memory_sources"])
-    per_source = int(settings["memory_per_source"])
-    with _RECENT_BATCH_OUTPUTS_LOCK:
-        snapshot = {key: list(values) for key, values in _RECENT_BATCH_OUTPUTS.items() if values}
-    if not snapshot:
-        return
-    with _DIVERSITY_MEMORY_LOCK:
-        order = [key for key in _DIVERSITY_MEMORY_TOUCHED if key in snapshot]
-    order += [key for key in snapshot if key not in order]
-    payload = {
-        key: [item[:600] for item in snapshot[key][-per_source:]]
-        for key in order[:sources]
-    }
-    try:
-        DB.set_setting(_DIVERSITY_MEMORY_SETTING, payload)
-    except Exception:
-        LOGGER.exception("写入多样性记忆失败")
-
-
-# One lexicon category family per visual dimension. Clothing, hair, eyes and
-# other identity categories stay out on purpose: the plugin already treats a
-# fixed subject and its attributes as locked, so a recipe must never rewrite them.
 _RECIPE_DIMENSION_RULES = (
     ("action", ("动作",), ("姿势", "运动")),
     ("setting", ("场景",), ("环境",)),
@@ -1401,7 +1144,7 @@ def _server_queue_worker() -> None:
                 raise RuntimeError(status or "LLM 未返回 Prompt")
             if not direct_prompt:
                 history.append(generated)
-                del history[:-_DIVERSITY_MEMORY_SIZE]
+                del history[-200:]
             if not direct_prompt and _coerce_bool(config.get("cache_result"), True):
                 if cancel_event.is_set() or not _server_queue_job_active(job):
                     DB.update_server_queue_job(job["id"], "cancelled", error="服务端队列已取消", expected_claim_token=job.get("claim_token"))
@@ -2318,18 +2061,15 @@ def _cancel_batch_generation(task_id=""):
 
 
 def _parse_batch_sources(source_text: str) -> tuple[list[str], dict[str, int]]:
-    sources, seen = [], set()
-    ignored, duplicates = 0, 0
+    sources = []
+    ignored = 0
     for line in str(source_text or "").splitlines():
         value = line.strip()
         if not value or value.startswith("#"):
             ignored += 1
             continue
-        if value in seen:
-            duplicates += 1
-        seen.add(value)
         sources.append(value)
-    return sources, {"ignored": ignored, "duplicates": duplicates}
+    return sources, {"ignored": ignored}
 
 
 def _normalize_generation_count(value, default=8):
@@ -2342,45 +2082,10 @@ def _normalize_generation_count(value, default=8):
         return default
 
 
-_SOURCE_DUPLICATION_WINDOW = 200
-
 
 def _source_duplication(sources: list[str]) -> tuple[list[str], dict[str, Any]]:
-    """Report sources that can only produce the same picture; optionally fold them.
-
-    Ten identical sources do not buy ten pictures: the prompt layer can only vary
-    what the source leaves open. Counting them is informative and free; folding is
-    opt-in because repeating one source on purpose is a legitimate workflow (one
-    subject, many scenes).
-    """
-    texts = [str(item or "").strip() for item in sources]
-    texts = [text for text in texts if text]
-    if len(texts) < 2:
-        return texts, {}
-    settings = _diversity_settings()
-    threshold = float(settings["similarity_threshold"])
-    # Pairwise comparison is quadratic: only the window a batch can actually use
-    # is worth scanning, and the tail is passed through untouched.
-    window = texts[:_SOURCE_DUPLICATION_WINDOW]
-    try:
-        clusters = _duplicate_clusters(window, threshold)
-    except Exception:
-        LOGGER.exception("源重复检测失败")
-        return texts, {}
-    duplicates = sum(len(cluster) - 1 for cluster in clusters)
-    if not duplicates:
-        return texts, {}
-    stats: dict[str, Any] = {
-        "content_duplicates": duplicates,
-        "content_duplicate_groups": len(clusters),
-        "content_threshold": threshold,
-    }
-    if not settings["source_fold_duplicates"]:
-        return texts, stats
-    dropped = {index for cluster in clusters for index in cluster[1:]}
-    kept = [text for index, text in enumerate(texts) if index not in dropped]
-    stats["content_folded"] = len(dropped)
-    return kept, stats
+    """Keep every requested source. Duplicate handling is an LLM concern."""
+    return [str(item or "").strip() for item in sources if str(item or "").strip()], {}
 
 
 def _build_inspiration_sources(
@@ -2525,7 +2230,6 @@ def _batch_generate(
         _BATCH_LOCK.release()
         raise
     pending, inserted, duplicates, skipped, failed, request_count = [], 0, 0, 0, 0, 0
-    batch_history = []
     used_lenses: set[str] = set()
     used_recipe_terms: set[str] = set()
     diversity_settings = globals().get("_diversity_settings")
@@ -2534,7 +2238,6 @@ def _batch_generate(
     # One seed per batch run: the coverage plan is deterministic inside the run
     # and different between runs, so reruns explore new mixes.
     recipe_seed = random.SystemRandom().getrandbits(32)
-    _BATCH_CONTEXT.history = batch_history
     issues = []
     result_rows = [] if continuous else [[index, source, "", "等待处理"] for index, source in enumerate(sources[:200], start=1)]
     total_label = "无限" if continuous else str(len(sources))
@@ -2648,7 +2351,6 @@ def _batch_generate(
                     0, False, "", "", False, _BATCH_CANCEL,
                     batch_directive + "\n" + (
                         f"这是同一批次中的独立任务第 {index}/{total_label} 条。"
-                        "批次上下文中的结果只用于排除重复，不要复制其措辞、构图、动作或物品组合；"
                         "请根据原要求自由选择变化，不要把任何变化维度当作硬性模板。"
                         + ("已有主体/角色 Tag、LoRA、权重和明确属性是锁定内容；仅添加服务同一画面的必要细节，不必补齐道具、天气或空间层次。" if lock_known and str(base_prompt or "").strip() else "")
                     ),
@@ -2687,9 +2389,6 @@ def _batch_generate(
                 return
             if generated:
                 consecutive_failures = 0
-                batch_history.append(generated_delta)
-                if continuous:
-                    del batch_history[:-200]
                 set_result(index, generated, "生成成功")
                 pending.append({
                     "prompt": generated, "output_mode": preset, "base_model": base_model, "score": 0,
@@ -2739,7 +2438,6 @@ def _batch_generate(
                 if _BATCH_ACTIVE_TASK_ID == task_id:
                     _BATCH_ACTIVE_TASK_ID = ""
                     _BATCH_CANCEL.clear()
-            _BATCH_CONTEXT.history = None
             _BATCH_LOCK.release()
 
 
@@ -3455,7 +3153,7 @@ def _run_llm_generation(
     source, provider, endpoint, model, api_key, initial_system, build_retry_system,
     finalize_result, runtime_connection, request_temperature, timeout, max_tokens,
     send_temperature, cancel_event=None, preserve_inference_settings=False,
-    gate_context=None, retry_limit=0, similarity_limit=_MAX_CONTENT_SIMILARITY,
+    gate_context=None, retry_limit=0, similarity_limit=0.82,
     retry_empty_result=False, candidate_quality=None, user_requirements="", protected_tokens=None,
 ):
     """Compatibility wrapper around the standalone generation kernel."""
@@ -3475,7 +3173,6 @@ def _run_llm_generation(
         credentials=CREDENTIALS, call_llm=call_llm,
         build_user_message=lambda request: build_user_message(request, user_requirements, protected_tokens),
         coerce_bool=_coerce_bool, fallback_request_kwargs=_fallback_request_kwargs,
-        worst_content_similarity=_worst_content_similarity,
         max_response_retries=_MAX_RESPONSE_RETRIES,
         candidate_quality=candidate_quality,
         protected_tokens=list(dict.fromkeys([
@@ -3633,28 +3330,11 @@ def _generate(
     from prompt_studio_core import extract_technical_tokens
     fixed_prompt_tokens = extract_technical_tokens(fixed_prompt_text)
     examples = []
-    if batch_history is None:
-        batch_history = list(getattr(_BATCH_CONTEXT, "history", None) or [])
-    batch_history = [str(item).strip() for item in batch_history if str(item).strip()]
     effective_batch_directive = str(batch_directive or "").strip()
-    context_outputs: list[str] = []
-    if effective_batch_directive:
-        recent_outputs = _recent_diverse_outputs(source)
-        context_outputs = [*recent_outputs, *batch_history]
-        exclusion_terms = _diversity_exclusion_terms_from_outputs(context_outputs, source)
-        # A coverage map is useful only when there is existing batch context.
-        # Keep it local to the diversity gate; explicit static references are
-        # already embedded in the batch source when the user enabled them.
-        static_tags = []
-        if exclusion_terms:
-            effective_batch_directive += "\n" + prompt_rule(
-                "coverage.generate", _RUNTIME_PROMPTS["coverage.generate"], terms=", ".join(exclusion_terms),
-            )
-    else:
-        # Ordinary generation is deterministic with respect to the user input.
-        # Static lexicon sampling is opt-in in the batch source builder; doing a
-        # hidden DB lookup here can add unrelated props, settings and backgrounds.
-        static_tags = []
+    # Batch variation is expressed in the request itself. Previous outputs are
+    # deliberately excluded from the generation path so no similarity gate or
+    # hidden exclusion ledger can alter the user's prompt.
+    static_tags = []
     operation_instruction = build_operation_instruction("Generate", base_model)
     try:
         system = build_system_prompt(
@@ -3665,18 +3345,13 @@ def _generate(
         return "", "", f"生成失败：{_safe_error(error)}"
     runtime_connection = dict(connection_settings or _connection_settings(provider))
     diversity = _diversity_settings()
-    gate_context = list(context_outputs) if effective_batch_directive else []
-    retry_limit = int(diversity["retry_limit"]) if gate_context else 0
-    similarity_limit = float(diversity["similarity_threshold"])
     quality_failure_reasons = []
     try:
         request_temperature = float(1.0 if temperature is None else temperature)
         if effective_batch_directive and not inline_delta and diversity["batch_temperature_floor"]:
             request_temperature = max(request_temperature, _MIN_INDEPENDENT_BATCH_TEMPERATURE)
         def build_retry_system(reason, attempt):
-            if reason == "diversity":
-                retry_key = "retry.generate.diversity"
-            elif reason == "quality":
+            if reason == "quality":
                 retry_key = "retry.inline.quality" if inline_delta else "retry.generate.quality"
             else:
                 retry_key = "retry.generate.response"
@@ -3713,7 +3388,7 @@ def _generate(
                 max_tags, structured_mode, region_count,
             ), runtime_connection, request_temperature, timeout, max_tokens,
             send_temperature, cancel_event, preserve_inference_settings,
-            gate_context, retry_limit, similarity_limit,
+            None, 0, 0.82,
             candidate_quality=candidate_quality, user_requirements=user_instruction,
             protected_tokens=fixed_prompt_tokens,
         )
@@ -3727,11 +3402,6 @@ def _generate(
         result = str(result or "").strip()
     except ValueError as error:
         return "", system, f"生成失败：{error}"
-    if result and gate_context:
-        try:
-            _remember_diverse_output(source, result)
-        except Exception:
-            LOGGER.exception("记录多样性记忆失败")
     cache_status = ""
     if cache_result and result:
         try:
@@ -3746,8 +3416,6 @@ def _generate(
             LOGGER.exception("保存生成 Prompt 到缓存失败")
             cache_status = f"（缓存未写入：{_safe_error(error)}）"
     status = "生成完成" + cache_status
-    if diversity_retries_used:
-        status += f"（内容重复，已重试 {diversity_retries_used} 次）"
     return result, system, status
 
 
@@ -3840,22 +3508,8 @@ def _expand_or_polish(
     directive = "" if faithful_edit else str(batch_directive or "").strip()
     if action_name == "Expand" and not directive:
         directive = _independent_creative_directive(recipe=())
-    previous = [] if faithful_edit else [str(item).strip() for item in (previous_outputs or []) if str(item).strip()]
-    if directive:
-        exclusion_terms = _diversity_exclusion_terms_from_outputs(previous, source)
-        if exclusion_terms:
-            directive += "\n" + prompt_rule(
-                "coverage.process", _RUNTIME_PROMPTS["coverage.process"], terms=", ".join(exclusion_terms),
-            )
-        fresh = [
-            str(term).strip() for term in static_tags
-            if str(term).strip().casefold() not in {item.casefold() for item in exclusion_terms}
-        ]
-        if fresh:
-            directive += (
-                "\nUNUSED DIRECTIONS for this item (local-lexicon terms this batch has not used yet): "
-                + ", ".join(fresh[:6])
-            )
+    # Each request carries its own variation directive. Earlier outputs are not
+    # used for similarity checks or exclusion terms.
     if directive:
         instruction += " " + prompt_rule("batch.process", _RUNTIME_PROMPTS["batch.process"])
     def build_transform_system(retry_instruction: str = "") -> str:
@@ -3874,18 +3528,13 @@ def _expand_or_polish(
     except (TypeError, ValueError):
         request_temperature = 1.0
     diversity_settings = _diversity_settings() if directive else {}
-    if directive and not preserve_inference_settings and (
-        diversity_settings.get("batch_temperature_floor")
-    ):
+    if directive and not preserve_inference_settings and diversity_settings.get("batch_temperature_floor"):
         request_temperature = max(request_temperature, _MIN_INDEPENDENT_BATCH_TEMPERATURE)
-    retry_limit = int(diversity_settings.get("retry_limit") or 0) if directive else 0
-    similarity_limit = float(diversity_settings.get("similarity_threshold") or _MAX_CONTENT_SIMILARITY)
-    gate_context = list(previous) if directive and previous else []
     runtime_connection = dict(connection_settings or _connection_settings(provider))
     quality_failure_reasons = []
     try:
         def build_retry_system(reason, attempt):
-            retry_reason = reason if reason in {"diversity", "quality"} else "response"
+            retry_reason = reason if reason in {"quality"} else "response"
             retry_key = f"retry.process.{retry_reason}"
             retry_directive = prompt_rule(retry_key, _RUNTIME_PROMPTS[retry_key], attempt=attempt)
             if reason == "quality" and quality_failure_reasons:
@@ -3910,20 +3559,12 @@ def _expand_or_polish(
                 max_tags, structured_mode, region_count, output_contract=output_contract,
             ), runtime_connection, request_temperature, timeout, max_tokens,
             send_temperature, cancel_event, preserve_inference_settings or faithful_edit,
-            gate_context, retry_limit, similarity_limit, retry_empty_result=True,
+            None, 0, 0.82, retry_empty_result=True,
             candidate_quality=candidate_quality,
             user_requirements=user_instruction,
             protected_tokens=protected_tokens,
         )
-        if result and directive:
-            try:
-                _remember_diverse_output(source, result)
-            except Exception:
-                LOGGER.exception("记录多样性记忆失败")
-        note = ""
-        if diversity_retries_used:
-            note += f"（内容重复，已重试 {diversity_retries_used} 次）"
-        return result, "处理完成" + note
+        return result, "处理完成"
     except Exception as error:
         return "", f"处理失败：{_safe_error(error)}"
 
@@ -7278,8 +6919,8 @@ def on_ui_tabs():
                     )
                     prompt_requirements_status = gr.Markdown(elem_classes=["lps-status"])
                 diversity_initial = _diversity_settings()
-                with gr.Accordion("批量多样性", open=False, elem_classes=["lps-settings-panel"]):
-                    gr.Markdown("批量创作生效，词库仅供参考。")
+                with gr.Accordion("批量创作", open=False, elem_classes=["lps-settings-panel"]):
+                    gr.Markdown("批量请求会按每条指令独立生成，词库配方和温度下限仅用于控制创作方向。")
                     with gr.Row():
                         diversity_recipe_enabled = gr.Checkbox(
                             label="词库配方", value=diversity_initial["recipe_enabled"],
@@ -7290,28 +6931,9 @@ def on_ui_tabs():
                             minimum=1, maximum=6, precision=0,
                             elem_id="llm_prompt_studio_diversity_recipe_dimensions",
                         )
-                        diversity_retry_limit = gr.Number(
-                            label="相似重试次数", value=diversity_initial["retry_limit"],
-                            minimum=0, maximum=_MAX_DIVERSITY_RETRIES, precision=0,
-                            elem_id="llm_prompt_studio_diversity_retry_limit",
-                        )
-                        diversity_similarity_threshold = gr.Number(
-                            label="相似度阈值", value=diversity_initial["similarity_threshold"],
-                            minimum=0.2, maximum=0.95, step=0.01,
-                            elem_id="llm_prompt_studio_diversity_similarity_threshold",
-                        )
-                    with gr.Row():
-                        diversity_memory_enabled = gr.Checkbox(
-                            label="多样性记忆", value=diversity_initial["memory_enabled"],
-                            elem_id="llm_prompt_studio_diversity_memory_enabled",
-                        )
                         diversity_batch_temperature_floor = gr.Checkbox(
                             label=f"批量温度下限（{_MIN_INDEPENDENT_BATCH_TEMPERATURE}）", value=diversity_initial["batch_temperature_floor"],
                             elem_id="llm_prompt_studio_diversity_batch_temperature_floor",
-                        )
-                        diversity_source_fold_duplicates = gr.Checkbox(
-                            label="折叠重复输入", value=diversity_initial["source_fold_duplicates"],
-                            elem_id="llm_prompt_studio_diversity_source_fold_duplicates",
                         )
                     with gr.Row(elem_classes=["lps-primary-actions"]):
                         diversity_save = gr.Button("保存", variant="primary", elem_id="llm_prompt_studio_diversity_save")
@@ -7514,9 +7136,7 @@ def on_ui_tabs():
             queue=False, trigger_mode="always_last", show_progress="hidden",
         )
         diversity_controls = [
-            diversity_recipe_enabled, diversity_recipe_dimensions, diversity_retry_limit,
-            diversity_similarity_threshold, diversity_memory_enabled,
-            diversity_batch_temperature_floor, diversity_source_fold_duplicates,
+            diversity_recipe_enabled, diversity_recipe_dimensions, diversity_batch_temperature_floor,
         ]
         diversity_save.click(
             _save_diversity_settings,

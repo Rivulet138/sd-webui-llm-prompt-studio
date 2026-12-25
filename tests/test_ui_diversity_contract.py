@@ -11,10 +11,7 @@ from test_queue_regressions import ROOT, StudioDB, ui_functions
 SOURCE = (ROOT / "scripts/prompt_studio_ui.py").read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
 UI = next(node for node in TREE.body if isinstance(node, ast.FunctionDef) and node.name == "on_ui_tabs")
-KEYS = (
-    "recipe_enabled", "recipe_dimensions", "retry_limit", "similarity_threshold",
-    "memory_enabled", "batch_temperature_floor", "source_fold_duplicates",
-)
+KEYS = ("recipe_enabled", "recipe_dimensions", "batch_temperature_floor")
 CONTROLS = ["diversity_" + key for key in KEYS]
 
 
@@ -73,12 +70,11 @@ class DiversityUiContractTests(unittest.TestCase):
                 "_coerce_bool", "_diversity_int", "_diversity_float", "_diversity_settings",
                 "_save_diversity_settings", "_load_diversity_controls", "_reset_diversity_settings",
                 constants=("_DIVERSITY_SETTINGS_KEY", "_DIVERSITY_SETTINGS_DEFAULTS",
-                           "_DIVERSITY_CONTROL_KEYS", "_MAX_CONTENT_SIMILARITY",
-                           "_MAX_DIVERSITY_RETRIES", "_DIVERSITY_MEMORY_SIZE"),
+                           "_DIVERSITY_CONTROL_KEYS"),
                 DB=StudioDB(Path(directory) / "settings.db"), _safe_error=str,
             )
             self.assertEqual(api._DIVERSITY_CONTROL_KEYS, KEYS)
-            values = (True, 4, 2, 0.6, False, True, True)
+            values = (True, 4, True)
             self.assertIn("已保存", api._save_diversity_settings(*values))
             self.assertEqual(api._load_diversity_controls(), values)
             *defaults, message = api._reset_diversity_settings()
@@ -95,7 +91,7 @@ class DiversityUiContractTests(unittest.TestCase):
 
     def test_readme_points_to_the_actual_control(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn('「提示词」页的“批量多样性”中启用词库配方', readme)
+        self.assertIn('「提示词」页的“批量创作”中启用词库配方', readme)
 
 
 if __name__ == "__main__":

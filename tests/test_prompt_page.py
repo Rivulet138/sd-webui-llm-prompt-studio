@@ -142,24 +142,20 @@ class PromptPageTests(unittest.TestCase):
 
     # -- diversity controls -------------------------------------------------
     def test_save_clamps_out_of_range_values(self):
-        message = self.api._save_diversity_settings(
-            "yes", 99, "many", 5.0, "no", "true", 0)
+        message = self.api._save_diversity_settings("yes", 99, "many")
         self.assertIn("已保存", message)
         stored = self.db.get_setting(self.api._DIVERSITY_SETTINGS_KEY, {})
-        self.assertEqual(stored["recipe_dimensions"], 6)
-        self.assertEqual(stored["retry_limit"], 1)
-        self.assertLessEqual(stored["similarity_threshold"], 0.95)
-        self.assertIs(stored["recipe_enabled"], True)
-        self.assertIs(stored["memory_enabled"], False)
-        self.assertIs(stored["batch_temperature_floor"], True)
-        self.assertIs(stored["source_fold_duplicates"], False)
+        self.assertEqual(stored, {
+            "recipe_enabled": True,
+            "recipe_dimensions": 6,
+            "batch_temperature_floor": False,
+        })
 
     def test_save_reports_the_effective_values(self):
-        message = self.api._save_diversity_settings(True, 4, 2, 0.6, True, False, True)
+        message = self.api._save_diversity_settings(True, 4, True)
+        self.assertIn("配方开", message)
         self.assertIn("维度 4", message)
-        self.assertIn("重试 2", message)
-        self.assertIn("阈值 0.60", message)
-        self.assertIn("自动折叠重复输入", message)
+        self.assertIn("温度下限开", message)
 
     def test_reset_writes_defaults_in_control_order(self):
         result = self.api._reset_diversity_settings()

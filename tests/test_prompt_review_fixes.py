@@ -213,7 +213,6 @@ class PromptReviewFixTests(unittest.TestCase):
                     api, calls = self.generation_api(candidate)
                     namespace = api._expand_or_polish.__globals__
                     namespace["_static_prompt_reference"].return_value = ["UNRELATED_LEXICON_PROP"]
-                    namespace["_diversity_exclusion_terms_from_outputs"].return_value = ["EXCLUDED_PROP"]
                     namespace["_diversity_settings"].return_value.update(
                         retry_limit=2, batch_temperature_floor=True)
                     result, status = self.invoke(
@@ -273,16 +272,13 @@ class PromptReviewFixTests(unittest.TestCase):
     def test_expand_keeps_creative_lexicon_and_diversity_context(self):
         api, calls = self.generation_api("1girl, reading, by_window")
         namespace = api._expand_or_polish.__globals__
-        namespace["_diversity_exclusion_terms_from_outputs"].return_value = ["EXCLUDED_PROP"]
         previous = ["1girl, standing, garden"]
         result, status = self.invoke(
             api, "Expand", batch_directive="CREATIVE_BATCH_MARKER", previous_outputs=previous)
         self.assertEqual(result, "1girl, reading, by_window", status)
         namespace["_static_prompt_reference"].assert_not_called()
-        self.assertEqual(namespace["_run_llm_generation"].call_args.args[15], previous)
-        api.similarity.assert_called_once()
-        namespace["_remember_diverse_output"].assert_called_once()
-        for marker in ("CREATIVE_BATCH_MARKER", "EXCLUDED_PROP"):
+        self.assertIsNone(namespace["_run_llm_generation"].call_args.args[15])
+        for marker in ("CREATIVE_BATCH_MARKER",):
             self.assertIn(marker, calls[0][4])
 
     def test_batch_generate_does_not_sample_static_lexicon_again(self):
@@ -487,7 +483,7 @@ class PromptReviewFixTests(unittest.TestCase):
     def test_creative_retries_keep_batch_and_pass_correction_separately(self):
         directive = "BATCH_ORIGINAL " + "x" * 4500
         for action in ("Generate", "Expand"):
-            for reason in ("response", "quality", "diversity"):
+            for reason in ("response", "quality"):
                 with self.subTest(action=action, reason=reason):
                     api, _calls = self.generation_api("1girl, reading")
                     namespace = api._generate.__globals__

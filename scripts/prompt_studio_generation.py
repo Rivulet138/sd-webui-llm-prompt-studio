@@ -20,27 +20,20 @@ def run_llm_generation(
     worst_content_similarity=None, max_response_retries=2, candidate_quality=None,
     protected_tokens=None,
 ):
-    """Run one provider request with response retries and diversity gating.
+    """Run one provider request with response and quality retries.
 
-    Application-specific policy is injected so this module remains independent
-    from Gradio, database state, and the UI's prompt builders.
+    Duplicate and similarity decisions belong to the LLM prompt contract. This
+    kernel keeps the legacy gate arguments for callers that still pass them,
+    but never performs post-generation similarity filtering or retrying.
     """
-    context = [str(item).strip() for item in (gate_context or []) if str(item).strip()]
-    retry_limit = max(0, int(retry_limit or 0)) if context else 0
-    similarity_limit = float(similarity_limit or 0.82)
     resolved_key = credentials.resolve(api_key, provider, endpoint)
     result = ""
-    accepted = ""
-    best_candidate = ""
-    best_score = -1.0
-    best_quality = float("-inf")
     quality_failures = 0
     quality_passes = 0
     retry_reason = ""
-    diversity_retries_used = 0
     attempt = 0
     system = initial_system
-    while attempt < 1 + max(max_response_retries, retry_limit):
+    while attempt < 1 + max_response_retries:
         attempt_system = system
         if retry_reason:
             attempt_system = build_retry_system(retry_reason, attempt)
@@ -115,26 +108,7 @@ def run_llm_generation(
             attempt += 1
             continue
         result = candidate
-        if not context:
-            break
-        score = worst_content_similarity(candidate, context, source)
-        if candidate_quality is not None:
-            if best_candidate == "" or quality > best_quality or (quality == best_quality and score < best_score):
-                best_candidate, best_quality, best_score = candidate, quality, score
-        elif best_candidate == "" or score < best_score:
-            best_candidate, best_score = candidate, score
-        if score < similarity_limit:
-            accepted = candidate
-            break
-        if attempt >= retry_limit:
-            break
-        retry_reason = "diversity"
-        attempt += 1
-        diversity_retries_used += 1
-    if accepted:
-        result = accepted
-    elif best_candidate:
-        result = best_candidate
-    elif quality_failures and not quality_passes:
+        break
+    if quality_failures and not quality_passes:
         raise CandidateQualityError("所有 LLM 候选均未通过质量校验。")
-    return result, system, diversity_retries_used
+    return result, system, 0

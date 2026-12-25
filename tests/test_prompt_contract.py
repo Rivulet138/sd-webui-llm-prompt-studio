@@ -103,10 +103,10 @@ class UiPromptTests(unittest.TestCase):
 
     def test_prompt_page_keeps_diversity_runtime_internal(self):
         self.assertIn('with gr.Tab("提示词"', self.source)
-        for key in ("recipe_enabled", "recipe_dimensions", "retry_limit",
-                    "similarity_threshold", "memory_enabled", "batch_temperature_floor",
-                    "source_fold_duplicates"):
+        for key in ("recipe_enabled", "recipe_dimensions", "batch_temperature_floor"):
             self.assertIn(f'"{key}"', self.source, key)
+        for removed_key in ("similarity_threshold", "memory_enabled", "source_fold_duplicates"):
+            self.assertNotIn(f'"{removed_key}"', self.source, removed_key)
         self.assertIn("_run_llm_generation", self.source)
         self.assertIn("_sample_lexicon_terms", self.source)
 

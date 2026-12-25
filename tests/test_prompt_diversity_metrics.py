@@ -103,12 +103,12 @@ class SingleSourceOfTruthTests(unittest.TestCase):
         self.assertTrue(metrics.SKELETON_TOKENS)
         self.assertTrue(metrics.SKELETON_TOKENS <= metrics.STOP_TOKENS)
 
-    def test_ui_module_does_not_redefine_the_vocabulary(self):
-        """The gate and the report must import one copy, not keep two."""
+    def test_ui_module_does_not_reintroduce_removed_similarity_vocabulary(self):
+        """The UI no longer owns or imports the removed similarity detector."""
         source = (ROOT / "scripts/prompt_studio_ui.py").read_text(encoding="utf-8")
         self.assertNotIn("_DIVERSITY_STOP_TOKENS = frozenset(", source)
         self.assertNotIn("_DIVERSITY_CONCEPT_ALIASES = {", source)
-        self.assertIn("from prompt_studio_diversity import", source)
+        self.assertNotIn("from prompt_studio_diversity import", source)
 
 
 if __name__ == "__main__":

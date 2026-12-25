@@ -18,76 +18,28 @@ from types import SimpleNamespace
 from test_queue_regressions import StudioDB, ui_functions
 from prompt_studio_core import (
     LLMRequestError,
-    _cosine,
-    _tokens,
     build_operation_instruction,
     build_system_prompt,
     build_user_message,
-)
-from prompt_studio_diversity import (
-    CONCEPT_ALIASES,
-    SKELETON_WORDS,
-    STOP_TOKENS,
-    duplicate_clusters as _duplicate_clusters,
 )
 from prompt_studio_lexicon_sampling import sample_references, sample_terms
 from prompt_studio_generation import run_llm_generation
 
 DIVERSITY_CONSTANTS = (
-    "_DIVERSITY_SKELETON_TOKENS",
-    "_MAX_CONTENT_SIMILARITY",
-    "_DIVERSITY_SETTINGS_KEY",
-    "_DIVERSITY_MEMORY_SETTING",
-    "_DIVERSITY_SETTINGS_DEFAULTS",
-    "_DIVERSITY_MEMORY_SIZE",
-    "_DIVERSITY_LEDGER_LIMIT",
-    "_DIVERSITY_REFERENCE_LIMIT",
-    "_MIN_INDEPENDENT_BATCH_TEMPERATURE",
-    "_MAX_RESPONSE_RETRIES",
-    "_MAX_DIVERSITY_RETRIES",
-    "_RECIPE_DIMENSION_RULES",
-    "_RECIPE_EXCLUDED_CATEGORY_HINTS",
-    "_RECIPE_LABELS",
-    "_RECIPE_USED_TERMS",
-    "_RECIPE_USED_TERMS_LOCK",
-    "_RECIPE_USED_TERMS_LIMIT",
-    "_STATIC_REFERENCE_BLOCKLIST",
-    "_KEMONOMIMI_MARKERS",
-    "_KEMONOMIMI_REFERENCE_CATEGORY_HINTS",
-    "_KEMONOMIMI_REFERENCE_EXCLUDED_HINTS",
-    "_SOURCE_DUPLICATION_WINDOW",
-    "_RECENT_BATCH_OUTPUTS",
-    "_RECENT_BATCH_OUTPUTS_LOCK",
-    "_DIVERSITY_MEMORY_LOADED",
-    "_DIVERSITY_MEMORY_TOUCHED",
-    "_DIVERSITY_MEMORY_LOCK",
+    "_DIVERSITY_SETTINGS_KEY", "_DIVERSITY_SETTINGS_DEFAULTS",
+    "_MIN_INDEPENDENT_BATCH_TEMPERATURE", "_MAX_RESPONSE_RETRIES",
+    "_RECIPE_DIMENSION_RULES", "_RECIPE_EXCLUDED_CATEGORY_HINTS",
+    "_RECIPE_LABELS", "_RECIPE_USED_TERMS", "_RECIPE_USED_TERMS_LOCK",
+    "_RECIPE_USED_TERMS_LIMIT", "_STATIC_REFERENCE_BLOCKLIST",
+    "_KEMONOMIMI_MARKERS", "_KEMONOMIMI_REFERENCE_CATEGORY_HINTS",
+    "_KEMONOMIMI_REFERENCE_EXCLUDED_HINTS", "_SOURCE_DUPLICATION_WINDOW",
 )
 
 DIVERSITY_FUNCTIONS = (
-    "_is_kemonimimi_request",
-    "_kemonimimi_reference_categories",
-    "_coerce_bool",
-    "_diversity_int",
-    "_diversity_float",
-    "_diversity_settings",
-    "_canonical_diversity_tokens",
-    "_distinctive_tokens",
-    "_content_similarity",
-    "_is_diversity_duplicate",
-    "_worst_content_similarity",
-    "_diversity_exclusion_terms_from_outputs",
-    "_diversity_memory_key",
-    "_diversity_memory_touch",
-    "_load_diversity_memory",
-    "_persist_diversity_memory",
-    "_remember_diverse_output",
-    "_recent_diverse_outputs",
-    "_sample_lexicon_terms",
-    "_lexicon_recipe",
-    "_weighted_category",
-    "_recipe_schedule",
-    "_source_duplication",
-    "_recipe_directive_block",
+    "_is_kemonimimi_request", "_kemonimimi_reference_categories",
+    "_coerce_bool", "_diversity_int", "_diversity_settings",
+    "_sample_lexicon_terms", "_lexicon_recipe", "_weighted_category",
+    "_recipe_schedule", "_source_duplication", "_recipe_directive_block",
     "_static_prompt_reference",
 )
 
@@ -120,19 +72,13 @@ class DiversityLayerTests(unittest.TestCase):
         return ui_functions(
             *DIVERSITY_FUNCTIONS,
             constants=DIVERSITY_CONSTANTS,
-            _DIVERSITY_SKELETON_WORDS=SKELETON_WORDS,
-            _DIVERSITY_STOP_TOKENS=STOP_TOKENS,
-            _DIVERSITY_CONCEPT_ALIASES=CONCEPT_ALIASES,
             DB=db,
-            _tokens=_tokens,
-            _cosine=_cosine,
             Counter=collections.Counter,
             Iterable=Iterable,
             random=random,
             itertools=itertools,
             uuid=uuid,
             threading=threading,
-            _duplicate_clusters=_duplicate_clusters,
             _sample_lexicon_references=sample_references,
             _sample_lexicon_terms_impl=sample_terms,
             _run_llm_generation_impl=run_llm_generation,
@@ -158,29 +104,13 @@ class DiversityLayerTests(unittest.TestCase):
     def enable_recipe(self):
         self.db.set_setting(self.api._DIVERSITY_SETTINGS_KEY, {"recipe_enabled": True})
 
-    # -- duplicate rule -------------------------------------------------
-    def test_shared_subject_skeleton_is_not_content(self):
-        same_scene = self.api._content_similarity(KITCHEN_A, KITCHEN_B, FIXED_SOURCE)
-        other_scene = self.api._content_similarity(KITCHEN_A, STREET_C, FIXED_SOURCE)
-        self.assertGreater(same_scene, other_scene)
-        self.assertTrue(self.api._is_diversity_duplicate(KITCHEN_A, KITCHEN_B, FIXED_SOURCE))
-        self.assertFalse(self.api._is_diversity_duplicate(KITCHEN_A, STREET_C, FIXED_SOURCE))
-
-    def test_near_copies_and_empty_input_are_handled(self):
-        self.assertTrue(self.api._is_diversity_duplicate(KITCHEN_A, KITCHEN_A, FIXED_SOURCE))
-        self.assertFalse(self.api._is_diversity_duplicate("", KITCHEN_A, FIXED_SOURCE))
-        self.assertFalse(self.api._is_diversity_duplicate(KITCHEN_A, "", FIXED_SOURCE))
-
-    def test_threshold_is_respected(self):
-        self.assertTrue(self.api._is_diversity_duplicate(KITCHEN_A, KITCHEN_B, FIXED_SOURCE, 0.1))
-        self.assertFalse(self.api._is_diversity_duplicate(KITCHEN_A, STREET_C, FIXED_SOURCE, 0.95))
-
-    def test_ledger_no_longer_demands_avoiding_the_subject(self):
-        terms = self.api._diversity_exclusion_terms_from_outputs(
-            [KITCHEN_A, KITCHEN_B, STREET_C], FIXED_SOURCE)
-        self.assertTrue(terms)
-        forbidden = {"ears", "ear", "tail", "fluffy", "animal", "soft", "girl", "she", "her", "wearing"}
-        self.assertFalse(forbidden & set(terms), f"ledger still contains skeleton words: {terms}")
+    # Duplicate filtering is intentionally absent. Every request reaches the LLM.
+    def test_sources_are_kept_without_duplicate_metadata(self):
+        same = "固定主体：young girl。创作一条完整的单图 Prompt"
+        sources = [same, same, same, "a cat sleeping on a warm roof at noon"]
+        kept, stats = self.api._source_duplication(list(sources))
+        self.assertEqual(kept, sources)
+        self.assertEqual(stats, {})
 
     # -- lexicon recipe -------------------------------------------------
     def test_recipe_uses_visual_dimensions_only_and_never_repeats(self):
@@ -238,19 +168,6 @@ class DiversityLayerTests(unittest.TestCase):
         picks = self.api._lexicon_recipe(set(), dimensions=("action", "setting"))
         self.assertEqual([dimension for dimension, _name, _term in picks], ["action", "setting"])
 
-    def test_identical_sources_are_reported_and_optional_fold(self):
-        same = "固定主体：young girl。创作一条完整的单图 Prompt"
-        sources = [same, same, same, "a cat sleeping on a warm roof at noon"]
-        kept, stats = self.api._source_duplication(list(sources))
-        self.assertEqual(len(kept), 4)
-        self.assertEqual(stats["content_duplicates"], 2)
-        self.assertEqual(stats["content_duplicate_groups"], 1)
-        self.db.set_setting(
-            self.api._DIVERSITY_SETTINGS_KEY, {"source_fold_duplicates": True})
-        kept, stats = self.api._source_duplication(list(sources))
-        self.assertEqual(len(kept), 2)
-        self.assertEqual(stats["content_folded"], 2)
-
     def test_count_tags_never_enter_the_optional_vocabulary(self):
         self.make_lexicon()
         reference = self.api._static_prompt_reference("young girl")
@@ -266,33 +183,9 @@ class DiversityLayerTests(unittest.TestCase):
             "recipe_enabled": "no", "memory_per_source": -4,
         })
         settings = self.api._diversity_settings()
-        self.assertEqual(settings["retry_limit"], 1)
-        self.assertLessEqual(settings["similarity_threshold"], 0.95)
         self.assertLessEqual(settings["recipe_dimensions"], 6)
         self.assertFalse(settings["recipe_enabled"])
-        self.assertGreaterEqual(settings["memory_per_source"], 1)
         self.assertFalse(settings["batch_temperature_floor"])
-
-    # -- persistence ----------------------------------------------------
-    def test_memory_survives_a_process_restart(self):
-        accepted = self.api._remember_diverse_output(FIXED_SOURCE, KITCHEN_A)
-        self.assertTrue(accepted)
-        stored = self.db.get_setting(self.api._DIVERSITY_MEMORY_SETTING, {})
-        self.assertEqual(len(stored), 1)
-        self.assertEqual(list(stored.values())[0], [KITCHEN_A])
-
-        # Simulate a restart: drop every in-memory registry, keep the database.
-        shared_globals = self.api._load_diversity_memory.__globals__
-        shared_globals["_RECENT_BATCH_OUTPUTS"].clear()
-        shared_globals["_DIVERSITY_MEMORY_LOADED"] = False
-        self.assertEqual(self.api._recent_diverse_outputs(FIXED_SOURCE), [KITCHEN_A])
-        # A duplicate of the reloaded item is now rejected by the same rule.
-        self.assertFalse(self.api._remember_diverse_output(FIXED_SOURCE, KITCHEN_B))
-
-    def test_memory_is_disabled_without_writing(self):
-        self.db.set_setting(self.api._DIVERSITY_SETTINGS_KEY, {"memory_enabled": False})
-        self.api._remember_diverse_output(FIXED_SOURCE, KITCHEN_A)
-        self.assertEqual(self.db.get_setting(self.api._DIVERSITY_MEMORY_SETTING, {}), {})
 
 
 GENERATE_FUNCTIONS = DIVERSITY_FUNCTIONS + ("_run_llm_generation", "_generate",)
@@ -303,7 +196,7 @@ CONNECTION = {
 
 
 class GenerateGateTests(unittest.TestCase):
-    """The retry loop in ``_generate`` is the only place the gate can act."""
+    """Batch generation makes no post-generation similarity decision."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -323,23 +216,16 @@ class GenerateGateTests(unittest.TestCase):
         return ui_functions(
             *GENERATE_FUNCTIONS,
             constants=DIVERSITY_CONSTANTS,
-            _DIVERSITY_SKELETON_WORDS=SKELETON_WORDS,
-            _DIVERSITY_STOP_TOKENS=STOP_TOKENS,
-            _DIVERSITY_CONCEPT_ALIASES=CONCEPT_ALIASES,
             DB=self.db,
-            _tokens=_tokens,
-            _cosine=_cosine,
             Counter=collections.Counter,
             Iterable=Iterable,
             random=random,
             itertools=itertools,
             uuid=uuid,
             threading=threading,
-            _duplicate_clusters=_duplicate_clusters,
             _sample_lexicon_references=sample_references,
             _sample_lexicon_terms_impl=sample_terms,
             _run_llm_generation_impl=run_llm_generation,
-            _BATCH_CONTEXT=threading.local(),
             call_llm=fake_call,
             CREDENTIALS=SimpleNamespace(resolve=lambda *args: "fake-key"),
             build_system_prompt=build_system_prompt,
@@ -375,35 +261,13 @@ class GenerateGateTests(unittest.TestCase):
         self.assertNotIn("DIVERSITY RETRY", self.calls[0].system)
         self.assertEqual(status, "生成完成")
 
-    def test_similar_candidate_is_retried_and_replaced(self):
+    def test_batch_generation_does_not_retry_for_similarity_or_store_history(self):
         api = self.build([KITCHEN_B, STREET_C])
         prompt, _system, status = self.generate(api, history=[KITCHEN_A])
-        self.assertEqual(prompt, STREET_C)
-        self.assertEqual(len(self.calls), 2)
-        self.assertNotIn("DIVERSITY RETRY", self.calls[0].system)
-        self.assertIn("DIVERSITY RETRY", self.calls[1].system)
-        self.assertIn("重试 1 次", status)
-        self.assertEqual(self.calls[1].temperature, self.calls[0].temperature)
-
-    def test_diversity_retry_changes_temperature_only_without_preservation(self):
-        api = self.build([KITCHEN_B, STREET_C])
-        self.generate(api, history=[KITCHEN_A], preserve=False)
-        self.assertGreater(self.calls[1].temperature, self.calls[0].temperature)
-
-    def test_exhausted_retries_still_return_the_best_candidate(self):
-        api = self.build([KITCHEN_A, KITCHEN_B])
-        prompt, _system, status = self.generate(api, history=[KITCHEN_A])
-        self.assertEqual(len(self.calls), 2)
-        self.assertTrue(prompt)
-        self.assertNotEqual(prompt, KITCHEN_A)
-        self.assertIn("重试", status)
-
-    def test_accepted_prompt_is_remembered_for_the_next_run(self):
-        api = self.build([STREET_C])
-        self.generate(api, history=[KITCHEN_A])
-        stored = self.db.get_setting(api._DIVERSITY_MEMORY_SETTING, {})
-        self.assertEqual(len(stored), 1)
-        self.assertEqual(list(stored.values())[0], [STREET_C])
+        self.assertEqual(prompt, KITCHEN_B)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(status, "生成完成")
+        self.assertEqual(self.db.get_setting("prompt_diversity_memory_v1", {}), {})
 
     def test_temperature_floor_respects_preservation_setting(self):
         api = self.build([STREET_C])
@@ -418,22 +282,6 @@ class GenerateGateTests(unittest.TestCase):
         api = self.build([STREET_C])
         self.generate(api, history=[KITCHEN_A], preserve=False)
         self.assertAlmostEqual(self.calls[0].temperature, api._MIN_INDEPENDENT_BATCH_TEMPERATURE)
-
-    def test_gate_prompt_maps_coverage_instead_of_only_prohibiting(self):
-        api = self.build([STREET_C])
-        _prompt, _system, _status = self.generate(api, history=[KITCHEN_A, KITCHEN_B])
-        system = self.calls[0].system
-        self.assertIn("Optional coverage context already used in this batch", system)
-        self.assertNotIn("DIVERSITY LEDGER", system)
-        self.assertNotIn("Do not reuse their scene structure", system)
-
-    def test_gate_can_be_disabled_and_keeps_one_call(self):
-        api = self.build([STREET_C])
-        self.db.set_setting(api._DIVERSITY_SETTINGS_KEY, {"retry_limit": 0})
-        api = self.build([KITCHEN_B])
-        prompt, _system, _status = self.generate(api, history=[KITCHEN_A])
-        self.assertEqual(len(self.calls), 1)
-        self.assertEqual(prompt, KITCHEN_B)
 
 
 if __name__ == "__main__":

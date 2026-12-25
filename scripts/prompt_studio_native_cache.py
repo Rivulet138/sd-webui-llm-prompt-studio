@@ -2,8 +2,6 @@
 
 import re
 
-from prompt_studio_core import remove_prompt_overlap
-
 
 def validate_slot(slot):
     if slot not in {"txt2img", "img2img"}:
@@ -23,8 +21,7 @@ def merge_prompt(base_prompt, cached_prompt, write_mode, marker):
         token = str(marker or "{{LLM}}").strip() or "{{LLM}}"
         if token not in base:
             raise ValueError("当前 Prompt 中没有插入标记，请添加标记或更换写入方式")
-        return base.replace(token, remove_prompt_overlap(base, cached))
-    cached = remove_prompt_overlap(base, cached)
+        return base.replace(token, cached)
     if not base:
         return cached
     if not cached:

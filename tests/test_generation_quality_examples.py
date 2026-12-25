@@ -49,7 +49,7 @@ class CandidateQualityTests(unittest.TestCase):
         )
         return result, calls
 
-    def test_quality_selects_best_candidate_after_diversity_retries(self):
+    def test_similarity_parameters_do_not_trigger_candidate_retry(self):
         quality_calls = []
 
         def quality(source, candidate):
@@ -62,12 +62,9 @@ class CandidateQualityTests(unittest.TestCase):
             similarity=lambda candidate, context, source: 0.8,
         )
 
-        self.assertEqual(result[0], "better candidate")
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(quality_calls, [
-            ("source image", "first candidate"),
-            ("source image", "better candidate"),
-        ])
+        self.assertEqual(result[0], "first candidate")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(quality_calls, [("source image", "first candidate")])
 
     def test_quality_callback_failure_retries_then_raises_if_all_candidates_fail(self):
         def invalid_quality(source, candidate):

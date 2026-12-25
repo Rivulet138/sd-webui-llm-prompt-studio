@@ -836,9 +836,9 @@ class BatchTemperatureFloorTests(unittest.TestCase):
         self.generate()
         self.assert_inference_settings(self.api._MIN_INDEPENDENT_BATCH_TEMPERATURE)
 
-    def test_floor_stays_constant_across_diversity_retries(self):
+    def test_floor_applies_without_similarity_retry(self):
         self.generate(batch_history=["1girl, reading"])
-        self.assertEqual(self.provider.call_count, 2)
+        self.assertEqual(self.provider.call_count, 1)
         self.assert_inference_settings(self.api._MIN_INDEPENDENT_BATCH_TEMPERATURE)
 
     def test_batch_entry_point_honors_opt_in_and_preserves_other_settings(self):
@@ -855,7 +855,7 @@ class BatchTemperatureFloorTests(unittest.TestCase):
     def test_disabled_floor_keeps_zero_temperature(self):
         self.settings["batch_temperature_floor"] = False
         self.generate(batch_history=["1girl, reading"])
-        self.assertEqual(self.provider.call_count, 2)
+        self.assertEqual(self.provider.call_count, 1)
         self.assert_inference_settings(0.0)
 
     def test_ordinary_generation_keeps_zero_temperature(self):

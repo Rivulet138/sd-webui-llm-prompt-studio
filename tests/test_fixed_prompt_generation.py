@@ -126,7 +126,7 @@ class FixedPromptGenerationTests(unittest.TestCase):
         self.batch.generate.side_effect = generate
         self.namespace["_build_inspiration_sources"] = lambda *args: (["first", "second"], {})
         self.generate()
-        self.assertEqual(histories, [[], [self.delta]])
+        self.assertEqual(histories, [])
 
     def test_real_postprocessing_changes_only_supplement(self):
         api, calls = review_tests.PromptReviewFixTests().generation_api(self.delta)
@@ -222,16 +222,16 @@ class PromptOverlapContractTests(unittest.TestCase):
 
 
 class NativePromptCompositionTests(unittest.TestCase):
-    def test_append_removes_fixed_echo(self):
+    def test_append_preserves_full_cached_prompt_without_backend_overlap_cleanup(self):
         from prompt_studio_native_cache import merge_prompt
-        for mode, expected in [('append_end', 'masterpiece, cat'), ('append_start', 'cat, masterpiece')]:
+        for mode, expected in [('append_end', 'masterpiece, masterpiece, cat'), ('append_start', 'masterpiece, cat, masterpiece')]:
             self.assertEqual(merge_prompt('masterpiece', 'masterpiece, cat', mode, ''), expected)
-            self.assertEqual(merge_prompt('masterpiece', 'masterpiece', mode, ''), 'masterpiece')
+            self.assertEqual(merge_prompt('masterpiece', 'masterpiece', mode, ''), 'masterpiece, masterpiece')
 
     def test_marker_replaces_every_occurrence_literally(self):
         from prompt_studio_native_cache import merge_prompt
         self.assertEqual(merge_prompt('masterpiece, {{LLM}} / {{LLM}}', 'masterpiece, $& cat', 'marker', ''),
-                         'masterpiece, $& cat / $& cat')
+                         'masterpiece, masterpiece, $& cat / masterpiece, $& cat')
         self.assertEqual(merge_prompt('{{LLM}} / {{LLM}}', '', 'marker', ''), ' / ')
         self.assertEqual(merge_prompt('cat', 'cat, cat', 'replace', ''), 'cat, cat')
         with self.assertRaises(ValueError):
