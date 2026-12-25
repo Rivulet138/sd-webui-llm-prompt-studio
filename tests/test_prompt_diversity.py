@@ -242,7 +242,7 @@ class GenerateGateTests(unittest.TestCase):
             LLMRequestError=LLMRequestError,
         )
 
-    def generate(self, api, directive="Independent batch item.", history=None, preserve=True):
+    def generate(self, api, directive="Independent batch item."):
         return api._generate(
             request="", source_tags="young girl", preset="Krea 2 Natural", system_override="",
             base_model="Krea 2", safety="SFW", nsfw_injection="", user_instruction="",
@@ -250,8 +250,7 @@ class GenerateGateTests(unittest.TestCase):
             api_key="fake-key", temperature=1.1, timeout=30, max_tokens=1024, send_temperature=True,
             remove_bad=True, remove_terms="", shuffle=False, spaces=False, max_tags=0,
             structured_mode="Plain Prompt", region_count=1, cache_result=False,
-            batch_directive=directive, batch_history=history or [],
-            connection_settings=CONNECTION, preserve_inference_settings=preserve,
+            batch_directive=directive, connection_settings=CONNECTION,
         )
 
     def test_single_generation_is_untouched_by_the_gate(self):
@@ -259,16 +258,14 @@ class GenerateGateTests(unittest.TestCase):
         prompt, _system, status = self.generate(api, directive="")
         self.assertEqual(prompt, STREET_C)
         self.assertEqual(len(self.calls), 1)
-        self.assertNotIn("DIVERSITY RETRY", self.calls[0].system)
         self.assertEqual(status, "生成完成")
 
-    def test_batch_generation_does_not_retry_for_similarity_or_store_history(self):
+    def test_batch_generation_does_not_use_similarity_or_history_state(self):
         api = self.build([KITCHEN_B, STREET_C])
-        prompt, _system, status = self.generate(api, history=[KITCHEN_A])
+        prompt, _system, status = self.generate(api)
         self.assertEqual(prompt, KITCHEN_B)
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(status, "生成完成")
-        self.assertEqual(self.db.get_setting("prompt_diversity_memory_v1", {}), {})
 
 
 

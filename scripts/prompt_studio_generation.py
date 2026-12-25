@@ -1,7 +1,6 @@
 """Shared provider call/retry loop used by generation and transformations."""
 
 import json
-import math
 
 from prompt_studio_core import extract_technical_tokens, missing_technical_tokens
 
@@ -13,7 +12,7 @@ class CandidateQualityError(ValueError):
 def run_llm_generation(
     source, provider, endpoint, model, api_key, initial_system, build_retry_system,
     finalize_result, runtime_connection, request_temperature, timeout, max_tokens,
-    send_temperature, cancel_event=None, preserve_inference_settings=False,
+    send_temperature, cancel_event=None,
     retry_empty_result=False, credentials=None, call_llm=None,
     build_user_message=None, coerce_bool=None, fallback_request_kwargs=None,
     max_response_retries=2, candidate_quality=None,
@@ -36,8 +35,6 @@ def run_llm_generation(
         if retry_reason:
             attempt_system = build_retry_system(retry_reason, attempt)
         attempt_temperature = request_temperature
-        if attempt and retry_reason == "diversity" and not preserve_inference_settings:
-            attempt_temperature = min(2.0, request_temperature + 0.15 * attempt)
         try:
             raw_result = call_llm(
                 provider, endpoint, model, resolved_key, attempt_system,
@@ -58,13 +55,12 @@ def run_llm_generation(
             continue
         raw_candidate = str(raw_result or "").strip()
         system = attempt_system
-        quality = None
         if candidate_quality is not None:
             try:
-                quality = float(candidate_quality(source, raw_candidate))
+                valid = bool(candidate_quality(source, raw_candidate))
             except (TypeError, ValueError):
-                quality = float("-inf")
-            if not math.isfinite(quality):
+                valid = False
+            if not valid:
                 quality_failures += 1
                 result = ""
                 if attempt >= max_response_retries:
@@ -109,4 +105,4 @@ def run_llm_generation(
         break
     if quality_failures and not quality_passes:
         raise CandidateQualityError("所有 LLM 候选均未通过质量校验。")
-    return result, system, 0
+    return result, system

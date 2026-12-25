@@ -150,7 +150,7 @@ class CacheProcessApiTests(unittest.TestCase):
             self.assertEqual(settings["connection_settings"]["model"], "saved-transform-model")
             self.assertEqual(settings["system_override"], "saved supplement")
 
-    def test_api_expand_batch_gets_variation_directions_and_prior_results(self):
+    def test_api_expand_batch_gets_variation_directions_without_history_state(self):
         records = [
             {"id": 1, "prompt": "same character", "_cache_source": "cache"},
             {"id": 2, "prompt": "same character", "_cache_source": "cache"},
@@ -167,10 +167,6 @@ class CacheProcessApiTests(unittest.TestCase):
         self.assertEqual(
             [call["batch_directive"] for call in transform_calls],
             ["variation-1", "variation-2"],
-        )
-        self.assertEqual(
-            [call["previous_outputs"] for call in transform_calls],
-            [[], ["expanded 1"]],
         )
 
     def test_selected_scope_only_processes_requested_source_record(self):

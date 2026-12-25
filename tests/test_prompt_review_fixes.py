@@ -1,6 +1,5 @@
 """Regressions for faithful edits, inference settings, and shared validation."""
 import json
-import math
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -9,7 +8,7 @@ from test_queue_regressions import ui_functions
 from test_prompt_generation_quality import quality_api
 from prompt_studio_core import (
     MODEL_PRESET_FORMATS, PRESETS, build_operation_instruction, build_system_prompt, build_user_message,
-    is_sfw_output, process_tags, regional_format,
+    is_sfw_output, process_tags, regional_format, canonicalize_booru_tags,
 )
 from prompt_studio_generation import CandidateQualityError, run_llm_generation
 
@@ -97,11 +96,11 @@ class PromptReviewFixTests(unittest.TestCase):
             _workflow_settings=lambda: workflow, _save_workflow_values=Mock(),
             _lexicon_recipe=Mock(return_value=[]), _independent_creative_directive=lambda **kwargs: "",
             _immutable_technical_tokens=quality._immutable_technical_tokens,
-            _prompt_quality_score=quality._prompt_quality_score,
+            _validate_prompt_output=quality._validate_prompt_output,
             _run_llm_generation=Mock(side_effect=generate), CandidateQualityError=CandidateQualityError,
             build_system_prompt=build_system_prompt, build_operation_instruction=build_operation_instruction,
             is_sfw_output=is_sfw_output, process_tags=process_tags,
-            canonicalize_booru_tags=quality._prompt_quality_score.__globals__["canonicalize_booru_tags"],
+            canonicalize_booru_tags=lambda text: canonicalize_booru_tags(text, vocabulary={}),
             regional_format=regional_format,
             _safe_error=str, LLMRequestError=RuntimeError,
             _BATCH_CONTEXT=SimpleNamespace(), DB=Mock(),
@@ -138,31 +137,24 @@ class PromptReviewFixTests(unittest.TestCase):
             source=connection.pop("source", "a girl reading"), action=action, **connection,
         )
 
-    def test_inline_delta_need_not_repeat_fixed_technical_tokens(self):
+    def test_complete_output_must_preserve_fixed_technical_tokens(self):
         api = quality_api()
         source = "FIXED PROMPT (IMMUTABLE):\n1girl, blue_eyes, <lora:foxStyle:0.8>"
-        self.assertTrue(math.isfinite(api._prompt_quality_score(
-            source, "reading, by_window, sunlight", "Danbooru Tags", output_contract="delta")))
-        self.assertTrue(math.isfinite(api._prompt_quality_score(
+        self.assertTrue(bool(api._validate_prompt_output(
+            source, "reading, by_window, sunlight", "Danbooru Tags")))
+        self.assertTrue(bool(api._validate_prompt_output(
             source, "reading, by_window, sunlight", "Danbooru Tags")))
 
-    def test_legacy_layered_contract_has_no_special_quality_admission(self):
-        quality = quality_api()._prompt_quality_score
+    def test_legacy_layered_contract_is_rejected_by_format_validation(self):
+        quality = quality_api()._validate_prompt_output
         for model, preset, valid in MODEL_OUTPUTS:
-            for contract in ("complete", "layered", "delta"):
-                with self.subTest(model=model, contract=contract):
-                    self.assertEqual(quality(
-                        "a girl reading", LEGACY_LAYERED_PROMPT, preset, model,
-                        output_contract=contract), float("-inf"))
-                    self.assertTrue(math.isfinite(quality(
-                        "a girl reading", valid, preset, model, output_contract=contract)))
+            with self.subTest(model=model):
+                self.assertFalse(quality("a girl reading", LEGACY_LAYERED_PROMPT, preset, model))
+                self.assertTrue(quality("a girl reading", valid, preset, model))
 
-    def test_duplicate_semantics_are_left_to_the_llm_for_all_contracts(self):
-        for contract in ("complete", "layered", "delta"):
-            with self.subTest(contract=contract):
-                self.assertTrue(math.isfinite(quality_api()._prompt_quality_score(
-                    "", "(1girl:1.1), (sole_female:1.2)", "Danbooru Tags",
-                    output_contract=contract)))
+    def test_duplicate_semantics_are_left_to_the_llm(self):
+        self.assertTrue(quality_api()._validate_prompt_output(
+            "", "(1girl:1.1), (sole_female:1.2)", "Danbooru Tags"))
 
     def test_inline_generation_accepts_delta_and_keeps_zero_temperature(self):
         complete = "1girl, blue_eyes, <lora:foxStyle:0.8>, reading, by_window, sunlight"
@@ -216,7 +208,6 @@ class PromptReviewFixTests(unittest.TestCase):
                     result, status = self.invoke(
                         api, action, base_model=model,
                         batch_directive="CREATIVE_BATCH_MARKER: change the weather and props.",
-                        previous_outputs=[candidate, "PREVIOUS_OUTPUT_MARKER"],
                     )
                     self.assertEqual(result, candidate, status)
                     self.assertEqual(len(calls), 1)
@@ -225,10 +216,9 @@ class PromptReviewFixTests(unittest.TestCase):
                         namespace[name].assert_not_called()
                     api.similarity.assert_not_called()
                     invocation = namespace["_run_llm_generation"].call_args.args
-                    self.assertEqual(len(invocation), 15)
-                    self.assertTrue(invocation[14])
+                    self.assertEqual(len(invocation), 14)
                     for marker in ("UNRELATED_LEXICON_PROP", "EXCLUDED_PROP", "CREATIVE_BATCH_MARKER",
-                                   "PREVIOUS_OUTPUT_MARKER", "<static_tag_lexicon purpose=",
+                                   "<static_tag_lexicon purpose=",
                                    "<batch_generation_directive purpose="):
                         self.assertNotIn(marker, calls[0][4])
                     self.assertEqual(calls[0][6], 0.0)
@@ -270,12 +260,11 @@ class PromptReviewFixTests(unittest.TestCase):
     def test_expand_keeps_creative_lexicon_and_diversity_context(self):
         api, calls = self.generation_api("1girl, reading, by_window")
         namespace = api._expand_or_polish.__globals__
-        previous = ["1girl, standing, garden"]
         result, status = self.invoke(
-            api, "Expand", batch_directive="CREATIVE_BATCH_MARKER", previous_outputs=previous)
+            api, "Expand", batch_directive="CREATIVE_BATCH_MARKER")
         self.assertEqual(result, "1girl, reading, by_window", status)
         namespace["_static_prompt_reference"].assert_not_called()
-        self.assertEqual(len(namespace["_run_llm_generation"].call_args.args), 15)
+        self.assertEqual(len(namespace["_run_llm_generation"].call_args.args), 14)
         for marker in ("CREATIVE_BATCH_MARKER",):
             self.assertIn(marker, calls[0][4])
 
@@ -322,8 +311,6 @@ class PromptReviewFixTests(unittest.TestCase):
                 namespace = api._generate.__globals__
                 namespace["_diversity_exclusion_terms_from_outputs"].return_value = ["garden"]
                 changes = dict(batch_directive="Keep the scene.")
-                if action == "Expand":
-                    changes["previous_outputs"] = ["1girl, garden"]
                 result = self.invoke(api, action, **changes)
                 self.assertEqual(result[0], "1girl, reading", result[-1])
                 self.assertIn("Preserve explicit facts, counts, negations, spatial relations", calls[0][4])
@@ -359,45 +346,40 @@ class PromptReviewFixTests(unittest.TestCase):
             self.assertEqual(result[0], "", result[-1])
             self.assertEqual(len(calls), 2)
 
-    def test_legacy_contract_keeps_tag_cleanup_and_technical_tokens(self):
+    def test_finalizer_keeps_tag_cleanup_and_technical_tokens(self):
         for preset in ("Danbooru Tags", "NoobAI Tags", "Anima Tags"):
-            for contract in ("complete", "layered"):
-                with self.subTest(preset=preset, contract=contract):
-                    api, _calls = self.generation_api("")
-                    result = api._finalize_generated_prompt(
-                        "1girl, watermark, reading, <lora:MyStyleXL:0.8>", preset, "SFW",
-                        remove_bad=True, remove_terms="reading", output_contract=contract)
-                    self.assertEqual(result, "1girl, <lora:MyStyleXL:0.8>")
+            with self.subTest(preset=preset):
+                api, _calls = self.generation_api("")
+                result = api._finalize_generated_prompt(
+                    "1girl, watermark, reading, <lora:MyStyleXL:0.8>", preset, "SFW",
+                    remove_bad=True, remove_terms="reading")
+                self.assertEqual(result, "1girl, <lora:MyStyleXL:0.8>")
 
-    def test_legacy_contract_does_not_bypass_tag_syntax_validation(self):
-        for contract in ("complete", "layered"):
-            for candidate in ("reading; sunlight", "1girl,", "(reading:1.2", "reading:strong"):
-                with self.subTest(contract=contract, candidate=candidate):
-                    api, _calls = self.generation_api("")
-                    with self.assertRaises(ValueError):
-                        api._finalize_generated_prompt(
-                            candidate, "Anima Tags", "SFW", output_contract=contract)
+    def test_finalizer_rejects_malformed_tag_syntax(self):
+        for candidate in ("reading; sunlight", "1girl,", "(reading:1.2", "reading:strong"):
+            with self.subTest(candidate=candidate):
+                api, _calls = self.generation_api("")
+                with self.assertRaises(ValueError):
+                    api._finalize_generated_prompt(candidate, "Anima Tags", "SFW")
 
-    def test_shared_finalizer_safety_conflicts_and_regional_format_are_unchanged(self):
-        for contract in ("complete", "layered"):
-            api, _calls = self.generation_api("")
-            for candidate in ("Let me explain.", "nude"):
-                with self.subTest(contract=contract, candidate=candidate), self.assertRaises(ValueError):
-                    api._finalize_generated_prompt(
-                        candidate, "Natural Language", "SFW", output_contract=contract)
-            self.assertEqual(api._finalize_generated_prompt(
-                "nude", "Natural Language", "NSFW", output_contract=contract), "nude")
-            wrapper = Mock(return_value="wrapped")
-            api._finalize_generated_prompt.__globals__["regional_format"] = wrapper
-            self.assertEqual(api._finalize_generated_prompt(
-                "A girl reads.", "Natural Language", "SFW", structured_mode="Regional JSON",
-                region_count=2, output_contract=contract), "wrapped")
-            wrapper.assert_called_once_with("A girl reads.", "Regional JSON", 2)
+    def test_finalizer_safety_conflicts_and_regional_format_are_unchanged(self):
+        api, _calls = self.generation_api("")
+        for candidate in ("Let me explain.", "nude"):
+            with self.subTest(candidate=candidate), self.assertRaises(ValueError):
+                api._finalize_generated_prompt(candidate, "Natural Language", "SFW")
+        self.assertEqual(api._finalize_generated_prompt(
+            "nude", "Natural Language", "NSFW"), "nude")
+        wrapper = Mock(return_value="wrapped")
+        api._finalize_generated_prompt.__globals__["regional_format"] = wrapper
+        self.assertEqual(api._finalize_generated_prompt(
+            "A girl reads.", "Natural Language", "SFW", structured_mode="Regional JSON",
+            region_count=2), "wrapped")
+        wrapper.assert_called_once_with("A girl reads.", "Regional JSON", 2)
 
     def test_technical_token_integrity_is_checked_by_generation_kernel(self):
         source = "FIXED PROMPT (IMMUTABLE):\nTriggerABC, <lora:MyStyleXL:0.8>"
-        quality = quality_api()._prompt_quality_score
-        self.assertTrue(math.isfinite(quality(source, "A girl reads.", "Natural Language")))
+        quality = quality_api()._validate_prompt_output
+        self.assertTrue(bool(quality(source, "A girl reads.", "Natural Language")))
 
     def test_polish_rejects_meta_output_unsafe_content_and_conflicts(self):
         for model, _preset, _candidate in MODEL_OUTPUTS:
@@ -456,7 +438,7 @@ class PromptReviewFixTests(unittest.TestCase):
                     builder = Mock(return_value="system")
                     namespace["build_system_prompt"] = builder
                     namespace["_run_llm_generation"] = Mock(side_effect=lambda *args, **kwargs: (
-                        "1girl, reading", args[6](reason, 1), 0))
+                        "1girl, reading", args[6](reason, 1)))
                     result = self.invoke(api, action, batch_directive=directive)
                     self.assertEqual(result[0], "1girl, reading", result[-1])
                     initial, retry = builder.call_args_list

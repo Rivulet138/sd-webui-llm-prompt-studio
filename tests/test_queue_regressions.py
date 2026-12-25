@@ -18,7 +18,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from prompt_studio_core import MODEL_PRESET_FORMATS, StudioDB, prompt_rule, remove_prompt_overlap
+from prompt_studio_core import MODEL_PRESET_FORMATS, StudioDB, prompt_rule
 from prompt_studio_core import normalize_sampling
 from prompt_studio_native_cache import extract_claim, merge_prompt, validate_slot
 
@@ -40,10 +40,9 @@ def ui_functions(*names, constants=(), **context):
     requested_names = set(names)
     if "_api_inline_generate" in requested_names or "_batch_generate" in requested_names:
         requested_names.update({"_template_preserves_fixed_prompt",
-                                "_uses_llm_fixed_prompt_decision", "_processed_kind_for_preset"})
-    if "_inline_generate" in requested_names:
-        requested_names.update({"_uses_llm_fixed_prompt_decision",
                                 "_processed_kind_for_preset"})
+    if "_inline_generate" in requested_names:
+        requested_names.update({"_processed_kind_for_preset"})
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in requested_names:
             selected.append(node)
@@ -53,7 +52,7 @@ def ui_functions(*names, constants=(), **context):
                 selected.append(node)
     selected.sort(key=lambda node: (node.lineno, node.col_offset))
     namespace = dict(Any=Any, StudioDB=StudioDB, MODEL_PRESET_FORMATS=MODEL_PRESET_FORMATS, threading=threading, time=time, json=json, re=re,
-                     hashlib=hashlib, uuid=uuid, prompt_rule=prompt_rule, remove_prompt_overlap=remove_prompt_overlap,
+                     hashlib=hashlib, uuid=uuid, prompt_rule=prompt_rule,
                      LOGGER=logging.getLogger("queue-test"), MAX_SERVER_QUEUE_REQUESTS=5000,
                      _canonical_preset=lambda value: str(value or "").strip())
     namespace.update(context)
@@ -347,7 +346,7 @@ class InputBoundaryTests(unittest.TestCase):
             build_system_prompt=lambda *_args, **_kwargs: "system",
             _connection_settings=lambda *_args: {},
             _diversity_settings=lambda: {},
-            _run_llm_generation=lambda *_args, **_kwargs: ("usable prompt", "system", 0),
+            _run_llm_generation=lambda *_args, **_kwargs: ("usable prompt", "system"),
             _remember_diverse_output=Mock(),
             _safe_error=str, LLMRequestError=RuntimeError,
         )

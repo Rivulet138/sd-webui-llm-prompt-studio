@@ -75,7 +75,6 @@ class WD14TransformTests(unittest.TestCase):
         self.assertEqual(settings["top_p"], 0.7)
         self.assertEqual(settings["top_k"], 20)
         self.assertEqual(settings["retry_count"], 1)
-        self.assertTrue(transform.call_args.kwargs["preserve_inference_settings"])
 
     def test_interrogate_then_transform_preserves_source_record(self):
         record = {"path": "image:source", "details": {"model_path": "audit.onnx"}}

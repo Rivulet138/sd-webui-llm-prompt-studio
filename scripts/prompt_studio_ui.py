@@ -177,10 +177,6 @@ _RUNTIME_PROMPTS = {
         "QUALITY RETRY: the previous result violated the selected output contract. "
         "Return one valid payload, preserving every required technical token exactly."
     ),
-    "retry.inline.quality": (
-        "QUALITY RETRY: the previous result violated the selected output contract. "
-        "Return only the expansion; fixed technical tokens stay in the source prefix and must not be repeated."
-    ),
     "retry.generate.response": "RESPONSE RETRY: the previous provider response reached its output limit without assistant text; return one concise result directly and do not spend output on analysis or reasoning.",
     "retry.process.quality": (
         "QUALITY RETRY {attempt}: the previous result violated the output contract "
@@ -208,7 +204,6 @@ _PROMPT_RULE_CHOICES = [
     ("词库配方", "recipe"),
     ("生成重试 · 格式", "retry.generate.quality"),
     ("生成重试 · 响应", "retry.generate.response"),
-    ("追加重试 · 格式", "retry.inline.quality"),
     ("处理重试 · 格式", "retry.process.quality"),
     ("处理重试 · 响应", "retry.process.response"),
 ]
@@ -1057,9 +1052,8 @@ def _server_queue_prepare_prompt(job, config, history, lenses, cancel_event):
         _coerce_bool(config.get("spaces"), False), max_tags,
         config.get("structured_mode", "Plain Prompt"), region_count,
         False, cancel_event,
-        _independent_batch_directive(job["position"], lenses), batch_history=history,
+        _independent_batch_directive(job["position"], lenses),
         connection_settings=connection_snapshot,
-        preserve_inference_settings=True,
     )
     return generated, status, False
 
@@ -2323,9 +2317,7 @@ def _batch_generate(
                         "请根据原要求自由选择变化，不要把任何变化维度当作硬性模板。"
                         + ("已有主体/角色 Tag、LoRA、权重和明确属性是锁定内容；仅添加服务同一画面的必要细节，不必补齐道具、天气或空间层次。" if lock_known and str(base_prompt or "").strip() else "")
                     ),
-                    preserve_inference_settings=True,
-                    inline_delta=False,
-                )
+                                        )
                 if generated and fixed_prompt and structured_mode not in {"Plain Prompt", "普通提示词"}:
                     generated = regional_format(generated, structured_mode, int(region_count or 1))
             except Exception as error:
@@ -2539,67 +2531,6 @@ def _stop_studio_generation(task_id, batch_id):
         queue_status, log = _server_queue_cancel_ui(batch_id)
         return status, queue_status, log
     return status, gr.update(), gr.update()
-
-
-def _retry_batch_issues(
-    selected_sources, issue_records, skip_failed,
-    preset, system_override, base_model, safety, nsfw_injection, user_instruction,
-    provider, endpoint, model, api_key, temperature, timeout, max_tokens, send_temperature,
-    remove_bad, remove_terms, shuffle, spaces, max_tags, structured_mode, region_count,
-    query="", filter_output_mode="全部", filter_base_model="全部", task_id="",
-):
-    issues = [dict(item) for item in (issue_records or []) if isinstance(item, dict) and item.get("source")]
-    requested = set(_selected_values(selected_sources))
-    selected = [
-        item for item in issues
-        if _batch_issue_key(item) in requested or str(item["source"]) in requested
-    ]
-    if not selected:
-        yield _batch_output("请先勾选需要手动重试的错误或跳过项。", gr.update(), gr.update(), issues, selected_sources)
-        return
-
-    selected_keys = {_batch_issue_key(item) for item in selected}
-    selected_indices = [item.get("index", "") for item in selected]
-    remaining = [item for item in issues if _batch_issue_key(item) not in selected_keys]
-    source_text = "\n".join(str(item["source"]) for item in selected)
-    generator = _batch_generate(
-        source_text, False, skip_failed,
-        preset, system_override, base_model, safety, nsfw_injection, user_instruction,
-        provider, endpoint, model, api_key, temperature, timeout, max_tokens, send_temperature,
-        remove_bad, remove_terms, shuffle, spaces, max_tags, structured_mode, region_count,
-        query, filter_output_mode, filter_base_model, selected, task_id,
-        sources_override=[str(item["source"]) for item in selected],
-        base_prompt=selected[0].get("base_prompt", ""),
-        lock_known=selected[0].get("lock_known", True),
-        destination=selected[0].get("destination", "cache"),
-    )
-    for status, table, cache_choices, _issue_table, _issue_choices, retry_issues, result_rows in generator:
-        remapped = []
-        for item in retry_issues:
-            updated = dict(item)
-            try:
-                retry_position = int(updated.get("index") or 0) - 1
-            except (TypeError, ValueError):
-                retry_position = -1
-            if 0 <= retry_position < len(selected_indices):
-                updated["index"] = selected_indices[retry_position]
-            remapped.append(updated)
-        combined = sorted([*remaining, *remapped], key=lambda item: int(item.get("index") or 0))
-        retained_selection = selected_sources if status == "已有批量任务正在运行。" else None
-        remapped_rows = []
-        for row in result_rows.get("value", []) if isinstance(result_rows, dict) else []:
-            updated_row = list(row)
-            try:
-                retry_position = int(updated_row[0]) - 1
-            except (TypeError, ValueError, IndexError):
-                retry_position = -1
-            if 0 <= retry_position < len(selected_indices):
-                updated_row[0] = selected_indices[retry_position]
-            remapped_rows.append(updated_row)
-        yield _batch_output(
-            f"手动重试：{status}", table, cache_choices, combined, retained_selection,
-            result_rows=remapped_rows,
-        )
 
 
 def _index_wildcards(path):
@@ -2830,7 +2761,7 @@ def _immutable_technical_tokens(prompt: str) -> list[str]:
 
 def _finalize_generated_prompt(
     result, preset, safety, remove_bad=True, remove_terms="", shuffle=False, spaces=False,
-    max_tags=0, structured_mode="Plain Prompt", region_count=1, *, output_contract="complete",
+    max_tags=0, structured_mode="Plain Prompt", region_count=1,
 ):
     """Validate, normalize, and format one provider response before it reaches the UI."""
     preset = _canonical_preset(preset)
@@ -2901,11 +2832,6 @@ def _processed_kind_for_preset(preset: str) -> str:
     if preset == "Danbooru + Natural":
         return "mixed"
     return "tags"
-
-
-def _uses_llm_fixed_prompt_decision(preset: str, fixed_prompt: str) -> bool:
-    """Every fixed prompt is resolved by the same LLM call that generates it."""
-    return bool(str(fixed_prompt or "").strip())
 
 
 def _system_prompt_editor_value(preset, override="", base_model="Pony / Illustrious"):
@@ -3069,7 +2995,7 @@ def _static_prompt_reference(
 def _run_llm_generation(
     source, provider, endpoint, model, api_key, initial_system, build_retry_system,
     finalize_result, runtime_connection, request_temperature, timeout, max_tokens,
-    send_temperature, cancel_event=None, preserve_inference_settings=False,
+    send_temperature, cancel_event=None,
     retry_empty_result=False, candidate_quality=None, user_requirements="", protected_tokens=None,
 ):
     """Compatibility wrapper around the standalone generation kernel."""
@@ -3084,7 +3010,7 @@ def _run_llm_generation(
     return _run_llm_generation_impl(
         source, provider, endpoint, model, api_key, initial_system, build_retry_system,
         finalize_result, runtime_connection, request_temperature, timeout, max_tokens,
-        send_temperature, cancel_event, preserve_inference_settings,
+        send_temperature, cancel_event,
         retry_empty_result,
         credentials=CREDENTIALS, call_llm=call_llm,
         build_user_message=lambda request: build_user_message(request, user_requirements, protected_tokens),
@@ -3098,40 +3024,29 @@ def _run_llm_generation(
     )
 
 
-def _prompt_quality_score(
-    source: str, candidate: str, preset: str, base_model: str = "", *,
-    output_contract: str = "complete",
-) -> float:
-    """Reject contract violations and weakly rank tag normalization, not image quality."""
+def _validate_prompt_output(
+    source: str, candidate: str, preset: str, base_model: str = "",
+) -> bool:
+    """Reject malformed or off-contract LLM output without ranking candidates."""
     text = str(candidate or "").strip()
     if not text or "\n" in text or "\r" in text:
-        return float("-inf")
+        return False
     lowered = text.casefold()
     if any(marker in lowered for marker in ("let me ", "here is", "as an ai", "corrected prompt")):
-        return float("-inf")
+        return False
 
     # Natural-language repetition and semantic conflicts are resolved in the LLM
     # contract. Local checks here are limited to response and preset formatting.
-    score = 0.0
     preset = _canonical_preset(preset)
     tag_mode = preset in {"Danbooru Tags", "Pony / Illustrious Tags", "NoobAI Tags", "Anima Tags", "Danbooru + Natural"}
     if tag_mode:
         from prompt_studio_core import split_prompt_tags
 
         parts = [item.strip() for item in split_prompt_tags(text) if item.strip()]
-        canonicalizer = globals().get("canonicalize_booru_tags")
-        if callable(canonicalizer):
-            canonical = canonicalizer(text)
-            tags = canonical.get("tags") or []
-            if canonical.get("dictionary_found"):
-                unknown = canonical.get("unknown") or []
-                if tags:
-                    score += 2.5 * (1.0 - (len(unknown) / len(tags)))
-                    score -= min(2.0, len(unknown) * 0.12)
         if text.endswith(",") or ";" in text:
-            return float("-inf")
+            return False
         if any(item.count("(") != item.count(")") or item.count("[") != item.count("]") for item in parts):
-            return float("-inf")
+            return False
         for item in parts:
             if ":" in item and not item.lower().startswith(("<lora:", "<lyco:", "<hypernet:")):
                 weighted = re.fullmatch(
@@ -3140,17 +3055,13 @@ def _prompt_quality_score(
                     re.IGNORECASE,
                 )
                 if weighted is None:
-                    return float("-inf")
+                    return False
         if base_model in {"Pony / Illustrious", "NoobAI"}:
             has_supplied_score_anchor = bool(re.search(r"\bscore_[a-z0-9_]+\b", str(source or ""), re.IGNORECASE))
             if not has_supplied_score_anchor and any(re.search(r"\bscore_[a-z0-9_]+\b", item, re.IGNORECASE) for item in parts):
-                return float("-inf")
-        if any(len(re.findall(r"[A-Za-z]+", item)) > 5 for item in parts):
-            score -= 2.0
-        if any(term in lowered for term in ("masterpiece", "best quality", "ultra detailed", "8k", "artstation")):
-            score -= 1.25
+                return False
 
-    return score
+    return True
 
 
 def _generate(
@@ -3158,8 +3069,8 @@ def _generate(
     provider, endpoint, model, api_key, temperature, timeout, max_tokens, send_temperature,
     remove_bad, remove_terms, shuffle, spaces, max_tags, structured_mode, region_count,
     cache_result, cancel_event=None,
-    batch_directive="", batch_history=None,
-    connection_settings=None, preserve_inference_settings=False, inline_delta=False,
+    batch_directive="",
+    connection_settings=None,
 ):
     provider = _canonical_provider(provider)
     preset, base_model = _resolve_preset_model(preset, base_model)
@@ -3192,7 +3103,7 @@ def _generate(
         request_temperature = float(1.0 if temperature is None else temperature)
         def build_retry_system(reason, attempt):
             if reason == "quality":
-                retry_key = "retry.inline.quality" if inline_delta else "retry.generate.quality"
+                retry_key = "retry.generate.quality"
             else:
                 retry_key = "retry.generate.response"
             retry_directive = prompt_rule(retry_key, _RUNTIME_PROMPTS[retry_key], attempt=attempt)
@@ -3202,24 +3113,20 @@ def _generate(
                 retry_instruction=retry_directive,
             )
 
-        quality_checker = globals().get("_prompt_quality_score")
+        quality_checker = globals().get("_validate_prompt_output")
         candidate_quality = None
         if callable(quality_checker):
             def candidate_quality(original, candidate):
-                score = quality_checker(
-                    original, candidate, preset, base_model,
-                    output_contract="delta" if inline_delta else "complete",
-                )
-                return score
-        result, system, diversity_retries_used = _run_llm_generation(
+                return quality_checker(original, candidate, preset, base_model)
+        result, system = _run_llm_generation(
             source, provider, endpoint, model, api_key, system, build_retry_system,
             lambda raw: _finalize_generated_prompt(
                 raw, preset, safety, remove_bad, remove_terms, shuffle, spaces,
                 max_tags, structured_mode, region_count,
             ), runtime_connection, request_temperature, timeout, max_tokens,
-            send_temperature, cancel_event, preserve_inference_settings,
+            send_temperature, cancel_event,
             candidate_quality=candidate_quality, user_requirements=user_instruction,
-            protected_tokens=[] if inline_delta else extract_technical_tokens(source + "\n\n" + str(user_instruction or "")),
+            protected_tokens=extract_technical_tokens(source + "\n\n" + str(user_instruction or "")),
         )
     except LLMRequestError as error:
         if str(error) == "LLM request cancelled":
@@ -3275,8 +3182,7 @@ def _expand_or_polish(
     remove_bad=True, remove_terms="", shuffle=False, spaces=False, max_tags=0,
     structured_mode="Plain Prompt", region_count=1,
     cancel_event=None,
-    batch_directive="", previous_outputs=None,
-    connection_settings=None, preserve_inference_settings=False, protected_tokens=None,
+    batch_directive="", connection_settings=None, protected_tokens=None,
 ):
     action_name = _canonical_action(action)
     chained_actions = {
@@ -3290,7 +3196,7 @@ def _expand_or_polish(
             source, first_action, preset, system_override, base_model, safety, nsfw_injection,
             user_instruction, provider, endpoint, model, api_key, temperature, timeout, max_tokens,
             send_temperature, remove_bad, remove_terms, shuffle, spaces, max_tags, structured_mode,
-            region_count, cancel_event, "", None, connection_settings, preserve_inference_settings,
+            region_count, cancel_event, "", connection_settings,
         )
         if not converted:
             return "", f"格式转换失败：{convert_status}"
@@ -3298,8 +3204,8 @@ def _expand_or_polish(
             converted, second_action, preset, system_override, base_model, safety, nsfw_injection,
             user_instruction, provider, endpoint, model, api_key, temperature, timeout, max_tokens,
             send_temperature, remove_bad, remove_terms, shuffle, spaces, max_tags, structured_mode,
-            region_count, cancel_event, batch_directive, previous_outputs, connection_settings,
-            preserve_inference_settings, protected_tokens=protected_tokens,
+            region_count, cancel_event, batch_directive, connection_settings,
+            protected_tokens=protected_tokens,
         )
         if not result:
             return "", f"格式转换完成，但后续处理失败：{follow_up_status}"
@@ -3308,7 +3214,6 @@ def _expand_or_polish(
     preset, base_model = _resolve_preset_model(preset, base_model)
     structured_mode = _canonical_output_mode(structured_mode)
     faithful_edit = action_name in {"Convert", "Polish"}
-    output_contract = "complete"
     instruction = build_operation_instruction(action_name, base_model)
     # Prompt transformations must be driven by the source and operation
     # contract. Random lexicon terms are too likely to become unrelated props,
@@ -3347,19 +3252,18 @@ def _expand_or_polish(
             retry_directive = prompt_rule(retry_key, _RUNTIME_PROMPTS[retry_key], attempt=attempt)
             return build_transform_system(retry_directive)
 
-        quality_checker = globals().get("_prompt_quality_score")
+        quality_checker = globals().get("_validate_prompt_output")
         candidate_quality = None
         if callable(quality_checker):
             def candidate_quality(original, candidate):
-                score = quality_checker(original, candidate, preset, base_model, output_contract=output_contract)
-                return score
-        result, _final_system, diversity_retries_used = _run_llm_generation(
+                return quality_checker(original, candidate, preset, base_model)
+        result, _final_system = _run_llm_generation(
             source, provider, endpoint, model, api_key, system, build_retry_system,
             lambda raw: _finalize_generated_prompt(
                 raw, preset, safety, remove_bad, remove_terms, shuffle, spaces,
-                max_tags, structured_mode, region_count, output_contract=output_contract,
+                max_tags, structured_mode, region_count,
             ), runtime_connection, request_temperature, timeout, max_tokens,
-            send_temperature, cancel_event, preserve_inference_settings or faithful_edit,
+            send_temperature, cancel_event,
             retry_empty_result=True,
             candidate_quality=candidate_quality,
             user_requirements=user_instruction,
@@ -3751,7 +3655,6 @@ def _png_batch_run(
     progress_interval = max(1, (len(records) + 99) // 100)
     skipped_existing = reused = 0
     outcomes = {}
-    previous_outputs = []
     try:
         for position, record in enumerate(records, 1):
             if cancel_event.is_set():
@@ -3785,8 +3688,8 @@ def _png_batch_run(
                     nsfw_injection, user_instruction, provider, endpoint, model,
                     api_key, temperature, timeout, max_tokens, send_temperature,
                     remove_bad, remove_terms, shuffle, spaces, max_tags, structured_mode, region_count,
-                    cancel_event, batch_directive, previous_outputs,
-                    connection_settings=connection_snapshot, preserve_inference_settings=True,
+                    cancel_event, batch_directive,
+                    connection_settings=connection_snapshot,
                 )
                 if not independent and not cancel_event.is_set():
                     outcomes[outcome_key] = (processed, llm_status)
@@ -3797,8 +3700,6 @@ def _png_batch_run(
                         pending["status"], pending["error"] = "已取消", "尚未处理"
                 break
             if processed:
-                if independent:
-                    previous_outputs.append(processed)
                 # The receiver uses this field to decide whether the result is
                 # safe to store as natural language. The selected output
                 # preset defines the protocol; the operation only changes how
@@ -4525,8 +4426,7 @@ def _inline_generate(
         generation_mode, region_count, cache_result and not lock_source, cancel_event,
         prompt_rule("inline_fixed" if lock_source else "inline", fixed_contract) + "\n\n"
         + _independent_creative_directive(recipe=_lexicon_recipe(source=inline_source)),
-        connection_settings=connection, preserve_inference_settings=True,
-        inline_delta=False,
+        connection_settings=connection,
     )
     if generated and lock_source and cache_result:
         cached_prompt = generated
@@ -4583,7 +4483,7 @@ def inject_inline_before_negative(component, **kwargs):
 
 def _inline_cache_transform(source, action, preset, base_model, instruction, cancel_event,
                             workflow_settings=None, connection_settings=None, system_override=None,
-                            batch_directive="", previous_outputs=None, protected_tokens=None):
+                            batch_directive="", protected_tokens=None):
     workflow = dict(_workflow_settings() if workflow_settings is None else workflow_settings)
     connection = dict(_transform_llm_settings() if connection_settings is None else connection_settings)
     preset, base_model = _resolve_preset_model(preset, base_model)
@@ -4597,8 +4497,8 @@ def _inline_cache_transform(source, action, preset, base_model, instruction, can
         connection["temperature"], connection["timeout"], connection["max_tokens"], connection["send_temperature"],
         workflow["remove_bad"], workflow["remove_terms"], workflow["shuffle"], workflow["spaces"],
         workflow["max_tags"], "Plain Prompt", 1, cancel_event,
-        batch_directive=batch_directive, previous_outputs=previous_outputs,
-        connection_settings=connection, preserve_inference_settings=True, protected_tokens=protected_tokens,
+        batch_directive=batch_directive,
+        connection_settings=connection, protected_tokens=protected_tokens,
     )
 
 
@@ -4754,7 +4654,6 @@ def _api_cache_process(payload: dict[str, Any]):
                         _independent_batch_directive(index, recipe=())
                         if action in {"Expand", "ConvertThenExpand"} else ""
                     ),
-                    previous_outputs=[item["prompt"] for item in stage["items"]],
                 )
                 if not str(result or "").strip():
                     raise ValueError(status or "LLM 未返回结果")
@@ -4979,7 +4878,6 @@ def _inline_cache_process_stage(stage, cancel_id):
                         _independent_batch_directive(index, recipe=())
                         if config["action"] in {"Expand", "ConvertThenExpand"} else ""
                     ),
-                    previous_outputs=[item["result"] for item in stage.get("items", [])],
                 )
                 if event.is_set():
                     break
@@ -5682,7 +5580,6 @@ def _wd14_transform(
         source, action, preset, system_override, base_model, safety, nsfw_injection,
         user_instruction, provider, endpoint, model, api_key, temperature, timeout,
         max_tokens, send_temperature, connection_settings=connection,
-        preserve_inference_settings=True,
     )
 
 
@@ -5966,7 +5863,7 @@ def _api_inline_generate(payload: dict[str, Any]):
         finally:
             _release_inline_request(slot, request_id, cancel_event)
     fixed_prompt = source_prompt if preserve_fixed_prompt else ""
-    if not generated and not fixed_prompt:
+    if not generated:
         raise ValueError(status)
     # Every model result is complete. A fixed prompt was supplied as source
     # context, and the LLM returned the final version after resolving overlap.

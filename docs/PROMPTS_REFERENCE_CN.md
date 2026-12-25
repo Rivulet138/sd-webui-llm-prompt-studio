@@ -398,30 +398,6 @@ Use only as much detail as the image request needs, and never pad to a word coun
 
 本地索引词库抽样得到 `{items}`。仅采用自然服务于当前画面的提示，保持用户指定的主体、身份、服装、LoRA 和明确约束。无关、杂乱或冲突条目直接省略，按所选预设自然控制长度，不为达到字数而补充内容，也避免引入风格、媒介、画质及艺术家词。具体布光描述仍可使用。
 
-### 6.5 已用内容上下文 `coverage.generate`
-
-**默认英文**
-
-```text
-Optional coverage context already used in this batch: {terms}. Avoid repeating these concepts only where the request allows variation.
-```
-
-**中文对照**
-
-`{terms}` 表示当前批次已经使用的内容，只在请求允许变化时避免重复这些概念。
-
-### 6.6 处理已用内容上下文 `coverage.process`
-
-**默认英文**
-
-```text
-COVERAGE SO FAR in this batch: {terms}. Use it only as context; vary only dimensions explicitly left open by the user. Do not change fixed facts or add unrelated details to avoid repetition.
-```
-
-**中文对照**
-
-将 `{terms}` 作为当前批次已用内容的参考，只变化用户明确开放的维度。保留固定事实，避免为去重添加无关细节。
-
 ### 6.7 批量处理合同 `batch.process`
 
 **默认英文**
@@ -454,21 +430,7 @@ Preserve the core subject identity and all explicit user constraints. Vary only 
 
 ### 8.1 内嵌生成的源消息包装
 
-**实际英文**
-
-```text
-FIXED PROMPT (IMMUTABLE):
-{source_prompt}
-
-INLINE VARIATION REQUEST:
-{variation_request}
-
-TECHNICAL TOKENS (verbatim, excluded from semantic expansion): {tokens}. These tokens stay in the fixed prefix; do not repeat or replace them in the expansion.
-```
-
-**中文对照**
-
-固定 Prompt 被放入不可变前缀，变化请求单独标记。技术标记逐字列出并留在固定前缀中，模型只生成可追加的语义扩展。
+固定 Prompt 与变化要求作为同一次 LLM 请求的完整上下文发送。模型返回最终可用的完整 Prompt，并自行决定重复、冲突或需要改写的自然语言内容。LoRA、加载器语法和明确声明的触发词通过独立的技术 Token 校验保护。
 
 ### 8.2 缓存 Krea 2 转换指令
 
@@ -481,93 +443,6 @@ Preserve all character names, identities, appearance and explicit details. Conve
 **中文对照**
 
 保留所有角色名称、身份、外观和明确细节。将标签转换为自然语言图像 Prompt。不要添加或修改技术标记。
-
-### 8.3 多样性重试
-
-**实际英文**
-
-```text
-DIVERSITY RETRY: the previous candidate repeated content that an earlier item of this batch already used. Keep the subject, identity and every explicit constraint, and vary only dimensions the request explicitly leaves open. Recipe hints and variation lenses remain optional; do not invent unrelated details or change fixed facts for variety.
-```
-
-**中文对照**
-
-多样性重试：上一候选重复了本批次早期条目已经使用的内容。保留主体、身份和所有明确约束，只改变用户明确开放的维度。配方提示和变化维度仍然是可选的，不要为了多样性虚构无关细节或改变固定事实。
-
-### 8.4 转换/扩写重试
-
-**实际英文**
-
-```text
-DIVERSITY RETRY {attempt}: the earlier candidate repeated content that an item of this batch already used. Vary only dimensions the request explicitly leaves open; preserve all fixed facts and do not add unrelated objects, settings or weather. Follow the required output contract and return exactly one result.
-```
-
-**中文对照**
-
-多样性重试：早期候选已经使用了本条目重复的内容。只改变用户明确开放的维度，保留所有固定事实，不添加无关物体、场景或天气。遵循输出合同，只返回一个结果。
-
-### 8.5 质量重试
-
-#### 普通生成 `retry.generate.quality`
-
-**默认英文**
-
-```text
-QUALITY RETRY: the previous result violated the selected output contract. Return one valid payload, preserving every required technical token exactly.
-```
-
-**中文对照**
-
-上一结果违反输出合同，返回一个有效结果，并精确保留每个必需技术标记。
-
-#### 内嵌增量 `retry.inline.quality`
-
-**默认英文**
-
-```text
-QUALITY RETRY: the previous result violated the selected output contract. Return only the expansion; fixed technical tokens stay in the source prefix and must not be repeated.
-```
-
-**中文对照**
-
-上一结果违反输出合同，只返回扩展内容。固定技术标记保留在源前缀中，扩展内容避免重复这些标记。
-
-#### 缓存处理 `retry.process.quality`
-
-**默认英文**
-
-```text
-QUALITY RETRY {attempt}: the previous result violated the output contract or dropped a fixed technical token. Return exactly one valid result and preserve each required technical token verbatim.
-```
-
-**中文对照**
-
-第 `{attempt}` 次质量重试。上一结果违反输出合同或丢失固定技术标记，返回一个有效结果并逐字保留每个必需技术标记。
-
-### 8.6 响应重试
-
-**实际英文**
-
-```text
-RESPONSE RETRY: the previous provider response reached its output limit without assistant text; return one concise result directly and do not spend output on analysis or reasoning.
-```
-
-**中文对照**
-
-响应重试：上一轮服务商响应达到输出限制且没有助手文本。直接返回一个简洁结果，不要把输出消耗在分析或推理上。
-
-
-#### 缓存处理响应重试 `retry.process.response`
-
-**默认英文**
-
-```text
-RESPONSE RETRY: return one concise result directly and do not spend output on analysis or reasoning.
-```
-
-**中文对照**
-
-直接返回一个简洁结果，避免将输出消耗在分析或推理上。
 
 ## 9. 实际生成流程
 
@@ -584,17 +459,17 @@ RESPONSE RETRY: return one concise result directly and do not spend output on an
 
 1. 每条记录独立构造用户请求，并通过同一系统提示词与模型预设处理。
 2. “忠实”模式不附加变化指令，且会复用同一输入的结果。
-3. “独立变化”模式额外加入完整单图合同、可选变化维度、请求 ID、可选词库配方以及本批已用内容上下文。勾选“静态词库抽样”，或在「提示词 → 批量多样性」启用词库配方后，批量请求会按条抽取词库配方。配方只是可选参考，模型可省略不适合当前画面的词条。
-4. 变化只作用于请求未固定的维度。重复检测失败时执行多样性重试，重试不改变用户约束。
+3. “独立变化”模式额外加入完整单图合同、可选变化维度、请求 ID 和可选词库配方。勾选“静态词库抽样”，或在「提示词 → 批量多样性」启用词库配方后，批量请求会按条抽取词库配方。配方只是可选参考，模型可省略不适合当前画面的词条。
+4. 变化只作用于请求未固定的维度。重复、冲突和自然语言合并由当前请求中的 LLM 判断完成。
 5. Convert 和 Polish 使用各自的操作模板，不继承独立变化指令。
-6. 批量温度下限按开关应用到独立变化生成。模板变化维度和词库目录会保存。
+6. 模板变化维度和词库目录会保存。
 
 ### 9.3 现有缓存的转换、扩写和润色
 
 1. 从选定缓存记录取出原始 Prompt，保留原文作为用户消息中的 `request`。
 2. Convert 使用“转换为所选模型预设”的操作模板。Expand 在用户约束内主动补充尚未指定的服装、场景、动作、互动道具、构图、视角和光线，处理要求可留空。Polish 按所选模型预设优化词汇、精度、属性归属和顺序，保留已有画面事实。
 3. “格式转换 → 润色”和“格式转换 → 扩写”先完成 Convert，再把结果交给下一步处理。普通转换、润色和扩写保持单步流程。
-4. 扩写附带随机变化维度，批量扩写还会参考已完成结果进行相似度检测与重试。变化以用户允许的范围为准。用户附加要求作为同级约束传入用户消息。
+4. 扩写附带随机变化维度，变化以用户允许的范围为准。用户附加要求作为同级约束传入用户消息。
 5. 对 Krea 2 转换，技术标记在调用前从源文本剥离，要求模型保留角色身份与明确外观信息，完成转换后再把技术标记恢复到结果。
 6. 冲突源内容按用户明确的解决方式处理。用户未给出解决方式时，仅省略冲突细节。最终按目标格式和已有质量检查处理。
 7. Loader 标记和明确声明的触发词逐字保留。普通 Booru 标签可转写为自然语言。标签清理与数量上限保留 Loader 标记。
@@ -615,5 +490,5 @@ RESPONSE RETRY: return one concise result directly and do not spend output on an
 
 - 固定策略、预设、模型预设规则、质量规则和操作指令：`scripts/prompt_studio_core.py`。
 - UI 模板、内嵌合同、批量变化、重试和缓存转换指令：`scripts/prompt_studio_ui.py`。
-- LLM 请求、响应重试和相似度重试执行器：`scripts/prompt_studio_generation.py`。
+- LLM 请求与响应校验重试执行器：`scripts/prompt_studio_generation.py`。
 - Native Cache Prompt 合并：`scripts/prompt_studio_native_cache.py`。

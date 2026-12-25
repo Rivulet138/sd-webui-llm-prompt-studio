@@ -19,7 +19,6 @@ import socket
 import ssl
 import threading
 import time
-import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -777,7 +776,6 @@ class StudioDB:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_prompts_content_hash ON prompts(content_hash)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_server_queue_batch_position ON server_queue_jobs(batch_id, position)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_server_queue_status_updated ON server_queue_jobs(status, updated_at)")
-            conn.execute("DELETE FROM settings WHERE key IN ('prompt_diversity_memory_v1', 'prompt_similarity_v1')")
     @staticmethod
     def _record_hash(record: dict[str, Any]) -> str:
         fields = ["prompt", "output_mode", "base_model", "tags"]
@@ -2218,103 +2216,6 @@ def build_user_message(
     if tokens:
         payload["protected_technical_tokens"] = tokens[:64]
     return "<user_image_request encoding=\"json\">\n" + _inert_json(payload) + "\n</user_image_request>"
-
-
-def _prompt_top_level_positions(value: str) -> list[bool] | None:
-    """Mark unescaped positions outside prompt groups, or reject broken groups."""
-    positions = []
-    stack = []
-    escaped = False
-    pairs = {"(": ")", "[": "]", "<": ">"}
-    for char in value:
-        positions.append(not stack and not escaped)
-        if escaped:
-            escaped = False
-        elif char == "\\":
-            escaped = True
-        elif char in pairs:
-            stack.append(pairs[char])
-        elif char in pairs.values():
-            if not stack or stack.pop() != char:
-                return None
-    positions.append(not stack and not escaped)
-    return None if stack or escaped else positions
-
-
-def remove_prompt_overlap(source: str, generated: str) -> str:
-    """Remove fixed prompt text repeated by an incremental generation.
-
-    Fixed-prompt workflows compose the source prompt with an LLM-generated
-    suffix. Providers occasionally ignore the suffix-only contract and echo
-    the source. This helper removes exact prompt echoes and repeated comma or
-    line-delimited parts while preserving genuinely new content.
-    """
-    source_text = str(source or "").strip()
-    generated_text = str(generated or "").strip()
-    if not generated_text:
-        return ""
-    if not source_text:
-        return generated_text
-
-    def compact(value: str) -> str:
-        return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", value)).strip().lower()
-
-    if compact(source_text) == compact(generated_text):
-        return ""
-
-    source_positions = _prompt_top_level_positions(source_text)
-    generated_positions = _prompt_top_level_positions(generated_text)
-    if source_positions is None or generated_positions is None:
-        return generated_text
-
-    # Match original offsets, and only remove echoes spanning complete groups.
-    escaped = r"\s+".join(re.escape(part) for part in re.split(r"\s+", source_text))
-    boundary = r"(?=$|[,;\r\n])"
-    if re.search(r"[.!?。！？]$", source_text):
-        boundary = r"(?=$|[,;\r\n]|\s)"
-    echo = re.compile(r"(^|[,;\r\n]\s*)" + escaped + boundary, re.IGNORECASE)
-    for match in echo.finditer(generated_text):
-        start = match.start() + len(match.group(1))
-        if not generated_positions[match.start()] or not generated_positions[start] or not generated_positions[match.end()]:
-            continue
-        end = match.end()
-        separator = re.match(r"[,;\r\n]\s*", generated_text[end:])
-        if separator:
-            end += separator.end()
-        generated_text = generated_text[:start] + generated_text[end:]
-        generated_text = re.sub(r"^[\s,;:]+|[\s,;:]+$", "", generated_text).strip()
-        break
-    if not generated_text:
-        return ""
-
-    def split_parts(value: str) -> list[str]:
-        positions = _prompt_top_level_positions(value)
-        if positions is None:
-            return [value]
-        parts = []
-        start = 0
-        for index, char in enumerate(value):
-            if positions[index] and char in ",\r\n":
-                if value[start:index].strip():
-                    parts.append(value[start:index].strip())
-                start = index + 1
-        if value[start:].strip():
-            parts.append(value[start:].strip())
-        return parts
-
-    def part_key(value: str) -> str:
-        item = compact(value)
-        weighted = re.fullmatch(
-            r"\(\s*([^():,]+?)\s*:\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*\)", item,
-        )
-        if weighted:
-            item = weighted.group(1).strip()
-        return re.sub(r"\s+", " ", item.replace("_", " ")).strip()
-
-    source_keys = {part_key(part) for part in split_parts(source_text)}
-    generated_parts = split_parts(generated_text)
-    remaining = [part for part in generated_parts if part_key(part) not in source_keys]
-    return generated_text if len(remaining) == len(generated_parts) else ", ".join(remaining).strip()
 
 
 def validate_endpoint(endpoint: str) -> str:

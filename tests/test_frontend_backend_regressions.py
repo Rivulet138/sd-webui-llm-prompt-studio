@@ -92,16 +92,14 @@ class LiveModelSelectionTests(unittest.TestCase):
         self.assertEqual(result["final_prompt"], complete)
         self.assertEqual(result["output_mode"], "replace")
 
-    def test_inline_api_keeps_fixed_prompt_when_semantic_delta_is_empty(self):
+    def test_inline_api_surfaces_generation_failure_instead_of_returning_fixed_prompt(self):
         api, inline, _auto, _profiles, _selections = self.api()
         fixed = "1girl, blue_eyes, <lora:foxStyle:0.8>"
-        inline.return_value = ("", "system", "ok")
-        result = api._api_inline_generate({
-            "slot": "txt2img", "request": "show the character", "source_tags": fixed,
-        })
-        self.assertEqual(result["fixed_prompt"], fixed)
-        self.assertIsNone(result["delta"])
-        self.assertEqual(result["final_prompt"], fixed)
+        inline.return_value = ("", "system", "generation failed: provider unavailable")
+        with self.assertRaisesRegex(ValueError, "provider unavailable"):
+            api._api_inline_generate({
+                "slot": "txt2img", "request": "show the character", "source_tags": fixed,
+            })
 
     def test_inline_api_does_not_lock_fixed_text_when_template_disables_preservation(self):
         api, inline, _auto, _profiles, _selections = self.api()

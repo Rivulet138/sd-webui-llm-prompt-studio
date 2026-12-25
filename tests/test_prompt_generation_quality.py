@@ -1,16 +1,15 @@
 """Regression tests for LLM candidate quality gates and reference examples."""
-import math
 import re
 import unittest
 
 from test_queue_regressions import ui_functions
-from prompt_studio_core import build_system_prompt, canonicalize_booru_tags
+from prompt_studio_core import build_system_prompt
 from prompt_studio_generation import CandidateQualityError, run_llm_generation
 
 
 def quality_api():
     return ui_functions(
-        "_immutable_technical_tokens", "_prompt_quality_score",
+        "_immutable_technical_tokens", "_validate_prompt_output",
         _LORA_TOKEN_RE=re.compile(r"<lora:[^>]+>", re.IGNORECASE),
         _TECHNICAL_TOKEN_RES=(
             re.compile(r"<lora:[^>]+>", re.IGNORECASE),
@@ -18,42 +17,34 @@ def quality_api():
             re.compile(r"<hypernet:[^>]+>", re.IGNORECASE),
         ),
         _canonical_preset=lambda value: str(value or "").strip(),
-        canonicalize_booru_tags=lambda text: canonicalize_booru_tags(
-            text, vocabulary={
-                "1girl": "1girl", "sole_female": "1girl",
-                "red_hair": "red_hair", "red hair": "red_hair",
-            }
-        ),
     )
 
 
 class CandidateQualityTests(unittest.TestCase):
     def test_inline_fixed_natural_language_can_be_rephrased(self):
         api = quality_api()
-        score = api._prompt_quality_score(
+        valid = api._validate_prompt_output(
             "FIXED PROMPT (IMMUTABLE):\na girl reading beside a window",
             "1girl, reading, by window, soft daylight",
             "Danbooru Tags",
         )
-        self.assertNotEqual(score, float("-inf"))
+        self.assertTrue(valid)
 
     def test_technical_token_presence_is_checked_by_generation_kernel(self):
         api = quality_api()
         source = "FIXED PROMPT (IMMUTABLE):\nfox_maid, <lora:foxStyle:0.8>"
-        self.assertTrue(math.isfinite(api._prompt_quality_score(source, "fox_maid", "Danbooru Tags")))
-        self.assertNotEqual(
-            api._prompt_quality_score(source, "fox_maid, <lora:foxStyle:0.8>", "Danbooru Tags"),
-            float("-inf"),
-        )
+        self.assertTrue(api._validate_prompt_output(source, "fox_maid", "Danbooru Tags"))
+        self.assertTrue(api._validate_prompt_output(
+            source, "fox_maid, <lora:foxStyle:0.8>", "Danbooru Tags"))
 
     def test_unknown_tags_are_a_soft_signal_not_a_hard_failure(self):
         api = quality_api()
-        self.assertTrue(math.isfinite(api._prompt_quality_score("", "unknown custom concept", "Danbooru Tags")))
+        self.assertTrue(api._validate_prompt_output("", "unknown custom concept", "Danbooru Tags"))
 
     def test_duplicate_decisions_are_left_to_the_llm(self):
         api = quality_api()
-        self.assertTrue(math.isfinite(api._prompt_quality_score("", "1girl, sole_female", "Danbooru Tags")))
-        self.assertTrue(math.isfinite(api._prompt_quality_score("", "red hair, red_hair", "Danbooru Tags")))
+        self.assertTrue(api._validate_prompt_output("", "1girl, sole_female", "Danbooru Tags"))
+        self.assertTrue(api._validate_prompt_output("", "red hair, red_hair", "Danbooru Tags"))
 
     def test_examples_are_escaped_and_labeled_as_inert_reference(self):
         system = build_system_prompt(
@@ -96,22 +87,22 @@ class GenerationKernelQualityTests(unittest.TestCase):
         return result, calls
 
     def test_invalid_quality_candidate_retries_then_accepts_valid(self):
-        (result, _system, _retries), calls = self.invoke(
-            ["bad", "good"], lambda _source, candidate: float("-inf") if candidate == "bad" else 1.0,
+        (result, _system), calls = self.invoke(
+            ["bad", "good"], lambda _source, candidate: False if candidate == "bad" else True,
         )
         self.assertEqual(result, "good")
         self.assertEqual(len(calls), 2)
 
     def test_all_invalid_candidates_raise_clear_error(self):
         with self.assertRaisesRegex(ValueError, "未通过质量校验"):
-            self.invoke(["bad"], lambda _source, _candidate: float("-inf"))
+            self.invoke(["bad"], lambda _source, _candidate: False)
 
     def test_raw_duplicate_is_rejected_before_finalizer_can_dedupe(self):
         finalized = []
-        (result, _system, _retries), calls = self.invoke(
+        (result, _system), calls = self.invoke(
             ["1girl, sole_female", "1girl, red_hair"],
             lambda _source, candidate: (
-                float("-inf") if candidate == "1girl, sole_female" else 1.0
+                False if candidate == "1girl, sole_female" else True
             ),
             lambda value: finalized.append(value) or ", ".join(dict.fromkeys(value.split(", "))),
         )
@@ -128,7 +119,7 @@ class GenerationKernelQualityTests(unittest.TestCase):
                 raise CandidateQualityError("invalid candidate")
             return value
 
-        (result, _system, _retries), calls = self.invoke(
+        (result, _system), calls = self.invoke(
             ["invalid", "valid"], lambda _source, _candidate: 1.0, finalize,
         )
         self.assertEqual(result, "valid")

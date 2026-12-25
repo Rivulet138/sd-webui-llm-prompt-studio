@@ -651,43 +651,6 @@
         });
     }
 
-    function removePromptOverlap(source, generated) {
-        const sourceText = String(source || "").trim();
-        let generatedText = String(generated || "").trim();
-        if (!generatedText || !sourceText) return generatedText;
-        if (canonicalPrompt(sourceText) === canonicalPrompt(generatedText)) return "";
-
-        const sourcePositions = promptTopLevelPositions(sourceText);
-        const generatedPositions = promptTopLevelPositions(generatedText);
-        if (!sourcePositions || !generatedPositions) return generatedText;
-
-        // Match original offsets, and only remove echoes spanning complete groups.
-        const escaped = sourceText.split(/\s+/).map(part => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+");
-        const boundary = /[.!?。！？]$/.test(sourceText) ? "(?=$|[,;\\r\\n]|\\s)" : "(?=$|[,;\\r\\n])";
-        const echo = new RegExp("(^|[,;\\r\\n]\\s*)" + escaped + boundary, "ig");
-        for (const match of generatedText.matchAll(echo)) {
-            const start = match.index + match[1].length;
-            if (!generatedPositions[match.index] || !generatedPositions[start] || !generatedPositions[match.index + match[0].length]) continue;
-            let end = match.index + match[0].length;
-            const separator = generatedText.slice(end).match(/^[,;\r\n]\s*/);
-            if (separator) end += separator[0].length;
-            generatedText = (generatedText.slice(0, start) + generatedText.slice(end)).replace(/^[\s,;:]+|[\s,;:]+$/g, "").trim();
-            break;
-        }
-        if (!generatedText) return "";
-
-        const partKey = value => {
-            let item = canonicalPrompt(value);
-            const weighted = item.match(/^\(\s*([^():,]+?)\s*:\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*\)$/);
-            if (weighted) item = weighted[1].trim();
-            return item.replace(/_/g, " ").replace(/\s+/g, " ").trim();
-        };
-        const sourceParts = new Set(splitPromptParts(sourceText).map(partKey));
-        const generatedParts = splitPromptParts(generatedText);
-        const remaining = generatedParts.filter(part => !sourceParts.has(partKey(part)));
-        return remaining.length === generatedParts.length ? generatedText : remaining.join(", ").trim();
-    }
-
     function composePrompt(basePrompt, generated, mode, marker) {
         const rawBase = String(basePrompt || "");
         const base = rawBase.trim();
@@ -696,15 +659,14 @@
         if (mode === "marker" && !base.includes(String(marker || "{{LLM}}").trim() || "{{LLM}}")) {
             throw new Error("Prompt 缺少插入标记，请添加标记或更换写入方式");
         }
-        const delta = removePromptOverlap(base, generated);
         if (mode === "marker") {
             const token = String(marker || "{{LLM}}").trim() || "{{LLM}}";
-            return base.split(token).join(delta);
+            return base.split(token).join(generatedText);
         }
-        if (!delta) return base;
+        if (!generatedText) return base;
         const join = (left, right) => [String(left || "").trim().replace(/[\s,]+$/, ""), String(right || "").trim().replace(/^[\s,]+/, "")].filter(Boolean).join(", ");
-        if (mode === "append_start") return join(delta, base);
-        return join(base, delta);
+        if (mode === "append_start") return join(generatedText, base);
+        return join(base, generatedText);
     }
 
     function immutableTechnicalTokens(source) {

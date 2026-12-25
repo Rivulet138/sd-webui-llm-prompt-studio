@@ -7,7 +7,7 @@ import unittest
 import test_generation_processing as generation_tests
 import test_prompt_review_fixes as review_tests
 from test_queue_regressions import ui_functions
-from prompt_studio_core import regional_format, remove_prompt_overlap
+from prompt_studio_core import regional_format
 
 
 class FixedPromptGenerationTests(unittest.TestCase):
@@ -38,7 +38,6 @@ class FixedPromptGenerationTests(unittest.TestCase):
         call = self.batch.generate.call_args
         self.assertIn("FIXED PROMPT (SOURCE CONTEXT):\n" + self.fixed, call.args[0])
         self.assertIn("INLINE VARIATION REQUEST:", call.args[0])
-        self.assertFalse(call.kwargs["inline_delta"])
         self.assertEqual(call.args[21], "Plain Prompt")
 
     def test_model_response_is_composed_without_code_level_overlap_removal(self):
@@ -102,13 +101,11 @@ class FixedPromptGenerationTests(unittest.TestCase):
         self.batch.generate.return_value = (self.delta, "system", "完成")
         outputs = self.generate(lock_known=False)
         self.assertEqual(outputs[-1][6]["value"][0][2], self.delta)
-        self.assertFalse(self.batch.generate.call_args.kwargs.get("inline_delta", False))
 
     def test_blank_fixed_prompt_uses_full_generation(self):
         self.batch.generate.return_value = (self.delta, "system", "完成")
         outputs = self.generate(base_prompt=" \n ")
         self.assertEqual(outputs[-1][6]["value"][0][2], self.delta)
-        self.assertFalse(self.batch.generate.call_args.kwargs.get("inline_delta", False))
 
     def test_regional_json_wraps_combined_prompt_after_generation(self):
         outputs = self.generate(structured_mode="Regional JSON", region_count=2)
@@ -142,33 +139,9 @@ class FixedPromptGenerationTests(unittest.TestCase):
             shuffle=True, spaces=True, max_tags=1,
         )
         result = outputs[-1][6]["value"][0][2]
-        self.assertEqual(result, "<lora:foxStyle:0.80>, reading")
+        self.assertCountEqual(result.split(", "), ["<lora:foxStyle:0.80>", "reading"])
         self.assertEqual(self.batch.raw_db.list_prompts()[0]["prompt"], result)
         self.assertEqual(len(calls), 1)
-
-    def test_failed_retry_reuses_fixed_text_and_result_destination(self):
-        self.batch.generate.return_value = ("", "system", "生成失败")
-        outputs = self.generate(destination="processed_cache")
-        issues = outputs[-1][5]
-        self.assertEqual(issues[0]["base_prompt"], self.fixed)
-        self.assertTrue(issues[0]["lock_known"])
-        self.assertEqual(issues[0]["destination"], "processed_cache")
-        self.batch.generate.return_value = (self.expected(), "system", "完成")
-        api = ui_functions(
-            "_retry_batch_issues", "_batch_issue_key",
-            _batch_generate=self.batch.api._batch_generate,
-            _batch_output=self.namespace["_batch_output"],
-            _selected_values=lambda values: values,
-            gr=self.namespace["gr"],
-        )
-        retry_options = {key: value for key, value in self.options.items() if key not in {
-            "source_text", "skip_existing", "generation_count", "base_prompt",
-        }}
-        retried = list(api._retry_batch_issues(
-            selected_sources=[issues[0]["source"]], issue_records=issues, **retry_options))
-        self.assertEqual(retried[-1][6]["value"][0][2], self.expected())
-        self.assertEqual(self.batch.result_db.list_prompts()[0]["prompt"], self.expected())
-        self.assertEqual(self.batch.raw_db.count_prompts(), 0)
 
     def test_checkbox_names_original_text_preservation(self):
         source = (Path(__file__).resolve().parents[1] / "scripts/prompt_studio_ui.py").read_text(encoding="utf-8")
@@ -214,14 +187,6 @@ class FixedPromptGenerationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class PromptOverlapContractTests(unittest.TestCase):
-    def test_shared_overlap_cases(self):
-        cases = json.loads(Path(__file__).with_name("prompt_overlap_cases.json").read_text(encoding="utf-8"))
-        for case in cases:
-            with self.subTest(case=case["name"]):
-                self.assertEqual(remove_prompt_overlap(case["source"], case["generated"]), case["expected"])
 
 
 class NativePromptCompositionTests(unittest.TestCase):

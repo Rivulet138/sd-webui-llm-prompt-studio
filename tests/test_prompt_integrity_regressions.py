@@ -23,9 +23,9 @@ from test_queue_regressions import ui_functions
 
 def ui_api(**overrides):
     """Load the real UI boundary functions without importing Gradio or databases."""
-    names = {"_coerce_bool", "_finalize_generated_prompt", "_prompt_quality_score",
+    names = {"_coerce_bool", "_finalize_generated_prompt", "_validate_prompt_output",
              "_immutable_technical_tokens", "_run_llm_generation", "_expand_or_polish",
-             "_uses_llm_fixed_prompt_decision", "_processed_kind_for_preset"}
+             "_processed_kind_for_preset"}
     namespace = dict(
         re=re, LOGGER=logging.getLogger(__name__), CandidateQualityError=CandidateQualityError,
         _canonical_preset=lambda value: str(value or "").strip(),
@@ -93,7 +93,7 @@ class LoaderIntegrityTests(unittest.TestCase):
         result, calls = generate(
             source, [source],
             lambda raw: api._finalize_generated_prompt(raw, "Danbooru Tags", "SFW", max_tags=1),
-            lambda original, raw: api._prompt_quality_score(original, raw, "Danbooru Tags"),
+            lambda original, raw: api._validate_prompt_output(original, raw, "Danbooru Tags"),
             max_response_retries=0,
         )
         self.assertEqual(result[0], source)
@@ -105,7 +105,7 @@ class LoaderIntegrityTests(unittest.TestCase):
         result, calls = generate(
             source, [source],
             lambda raw: api._finalize_generated_prompt(raw, "Danbooru Tags", "SFW"),
-            lambda original, raw: api._prompt_quality_score(original, raw, "Danbooru Tags"),
+            lambda original, raw: api._validate_prompt_output(original, raw, "Danbooru Tags"),
             max_response_retries=0,
         )
         self.assertEqual(result[0], source)
@@ -124,7 +124,7 @@ class LoaderIntegrityTests(unittest.TestCase):
             source, [source],
             lambda raw: api._finalize_generated_prompt(
                 raw, "Danbooru Tags", "SFW", spaces=True, max_tags=1),
-            lambda source, candidate: api._prompt_quality_score(source, candidate, "Danbooru Tags"),
+            lambda source, candidate: api._validate_prompt_output(source, candidate, "Danbooru Tags"),
         )
         self.assertEqual(result[0], source)
         self.assertEqual(len(calls), 1)
@@ -135,8 +135,7 @@ class LoaderIntegrityTests(unittest.TestCase):
         result, calls = generate(
             source, responses,
             lambda raw: "1girl" if raw == source else raw,
-            lambda source, candidate: 1.0 if not prompt_constraint_violations(source, candidate)
-            else float("-inf"),
+            lambda source, candidate: not prompt_constraint_violations(source, candidate),
         )
         self.assertEqual(result[0], responses[1])
         self.assertEqual(calls, ["initial", "quality-1"])
@@ -163,7 +162,7 @@ class LoaderIntegrityTests(unittest.TestCase):
                     lambda raw: api._finalize_generated_prompt(
                         raw, "Danbooru Tags", "SFW", spaces=True, max_tags=1,
                         structured_mode=mode, region_count=2),
-                    lambda source, candidate: api._prompt_quality_score(source, candidate, "Danbooru Tags"),
+                    lambda source, candidate: api._validate_prompt_output(source, candidate, "Danbooru Tags"),
                 )
                 text = json.loads(result[0])["base_prompt"] if mode == "Regional JSON" else result[0]
                 self.assertIn(r"<lora:folder\my_style:0.8>", text)
@@ -177,7 +176,7 @@ class NaturalConversionIntegrityTests(unittest.TestCase):
         natural = "A girl with blue eyes and long hair."
         result, calls = generate(
             source, [natural], lambda raw: raw,
-            lambda source, candidate: api._prompt_quality_score(source, candidate, "Krea 2 Natural"),
+            lambda source, candidate: api._validate_prompt_output(source, candidate, "Krea 2 Natural"),
         )
         self.assertEqual(result[0], natural)
         self.assertEqual(len(calls), 1)
@@ -215,7 +214,7 @@ class NaturalConversionIntegrityTests(unittest.TestCase):
         natural = "A girl with blue eyes. fox_maid, <lora:Style:1>"
         converted, calls = generate(
             source, [natural], lambda raw: raw,
-            lambda source, candidate: api._prompt_quality_score(source, candidate, "Krea 2 Natural"))
+            lambda source, candidate: api._validate_prompt_output(source, candidate, "Krea 2 Natural"))
         polished = "A blue-eyed girl. fox_maid, <lora:Style:1>"
         finalized = []
 
@@ -285,42 +284,32 @@ class NaturalConversionIntegrityTests(unittest.TestCase):
             "1girl, blue_eyes", "test", "http://localhost", "test", "", "initial",
             lambda reason, attempt: f"{reason}-{attempt}", finalized,
             {"retry_count": 0}, 0.5, 10, 200, False,
-            candidate_quality=lambda original, raw: api._prompt_quality_score(
+            candidate_quality=lambda original, raw: api._validate_prompt_output(
                 original, raw, "Krea 2 Natural"),
             user_requirements="Keep trigger word fox_maid unchanged.",
         )
         self.assertEqual(result[0], candidate)
         self.assertEqual(provider.call_count, 2)
 
-    def test_inline_delta_does_not_repeat_fixed_tokens(self):
-        provider = Mock(return_value="smiling")
+    def test_complete_inline_output_preserves_fixed_technical_tokens(self):
+        complete = "1girl, <lora:Style:1>, smiling"
+        provider = Mock(return_value=complete)
         api = ui_api(call_llm=provider)
         result = api._run_llm_generation(
             "FIXED PROMPT (IMMUTABLE):\n1girl, <lora:Style:1>\n\nINLINE VARIATION REQUEST:\nsmile",
             "test", "http://localhost", "test", "", "initial",
             lambda reason, attempt: f"{reason}-{attempt}", lambda raw: raw,
             {"retry_count": 0}, 0.5, 10, 200, False,
-            candidate_quality=lambda original, raw: api._prompt_quality_score(
-                original, raw, "Danbooru Tags", output_contract="delta"),
+            candidate_quality=lambda original, raw: api._validate_prompt_output(
+                original, raw, "Danbooru Tags"),
             user_requirements="",
-            protected_tokens=[],
+            protected_tokens=api._immutable_technical_tokens("FIXED PROMPT (IMMUTABLE):\n1girl, <lora:Style:1>"),
         )
-        self.assertEqual(result[0], "smiling")
+        self.assertEqual(result[0], complete)
         self.assertEqual(provider.call_count, 1)
 
 
 class NaturalFixedPromptDecisionTests(unittest.TestCase):
-    def test_natural_fixed_prompt_is_marked_for_single_llm_decision(self):
-        api = ui_api(
-            _processed_kind_for_preset=lambda preset: {
-                "Krea 2 Natural": "natural",
-                "Danbooru Tags": "tags",
-            }.get(preset, "tags"),
-        )
-        self.assertTrue(api._uses_llm_fixed_prompt_decision("Krea 2 Natural", "A girl with blue eyes."))
-        self.assertTrue(api._uses_llm_fixed_prompt_decision("Danbooru Tags", "1girl, blue_eyes"))
-        self.assertFalse(api._uses_llm_fixed_prompt_decision("Krea 2 Natural", ""))
-
     def test_natural_inline_generation_sends_fixed_prompt_to_llm_as_source_context(self):
         generate = Mock(return_value=(
             "Her eyes are blue while she reads beside a window.", "system", "ok",
@@ -356,7 +345,6 @@ class NaturalFixedPromptDecisionTests(unittest.TestCase):
         source = generate.call_args.args[1]
         self.assertIn("FIXED PROMPT (SOURCE CONTEXT):\nThe girl has blue eyes.", source)
         self.assertIn("INLINE VARIATION REQUEST:\nread beside a window", source)
-        self.assertFalse(generate.call_args.kwargs["inline_delta"])
         self.assertIn("Return one complete, directly usable English image prompt", generate.call_args.args[25])
 
 

@@ -158,20 +158,16 @@ class SinglePromptProcessingTests(unittest.TestCase):
             "connection_settings": {"model": "original-model"},
             "system_override": "preset supplement",
             "batch_directive": "",
-            "previous_outputs": [],
         })
         self.load_workflow.assert_called_once_with()
         self.load_connection.assert_called_once_with()
         self.profile.assert_called_once_with("Tags", "resolved-model")
 
-    def test_expand_batch_gets_distinct_directions_and_previous_results(self):
+    def test_expand_batch_gets_distinct_directions_without_history_state(self):
         list(self.process(action="Expand", generation_count=3))
         calls = self.transform.call_args_list
         self.assertEqual([call.kwargs["batch_directive"] for call in calls], [
             "variation-1", "variation-2", "variation-3",
-        ])
-        self.assertEqual([call.kwargs["previous_outputs"] for call in calls], [
-            [], ["processed prompt"], ["processed prompt", "processed prompt"],
         ])
 
     def test_empty_llm_response_surfaces_reason_without_saving(self):

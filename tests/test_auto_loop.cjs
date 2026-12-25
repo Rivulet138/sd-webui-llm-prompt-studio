@@ -66,7 +66,7 @@ function harness(options = {}) {
     const context = vm.createContext({ window, document, console, onAfterUiUpdate: fn => afterUiUpdateCallbacks.push(fn), setTimeout: nativeTimer, clearTimeout, setInterval, clearInterval, Blob, Event: DomEvent, AbortController, HTMLInputElement: Control, HTMLTextAreaElement: Control });
     const instrumented = source.replace(
         /\}\)\(\);\s*$/,
-        "window.__probe = { removePromptOverlap, composePrompt, waitForForgeGeneration: (...args) => waitForForgeGeneration(...args), renderServerQueue: (...args) => renderServerQueue(...args), installNativeSubmitBridges, runForgeGeneration, isForgeBusy, wait, enablePluginKeepAlive, serverQueueRowsHtml, watchServerQueue, studioFetch, setStudioFetch: fn => { studioFetch = fn; }, beginInlineRun, generateInlinePrompt, requestPromptApi, requestNativeCacheContext, commitInlineCacheCursor, handleNativeGenerate, nativeCacheConfig, startLinkedRun, syncCacheCursor, restoreNativeCacheClaim, restoreNativeCacheState: (...args) => restoreNativeCacheState(...args), installNativeCacheState: () => installNativeCacheState(), setForgeRunner: fn => { runForgeGeneration = fn; } };\n})();",
+        "window.__probe = { composePrompt, waitForForgeGeneration: (...args) => waitForForgeGeneration(...args), renderServerQueue: (...args) => renderServerQueue(...args), installNativeSubmitBridges, runForgeGeneration, isForgeBusy, wait, enablePluginKeepAlive, serverQueueRowsHtml, watchServerQueue, studioFetch, setStudioFetch: fn => { studioFetch = fn; }, beginInlineRun, generateInlinePrompt, requestPromptApi, requestNativeCacheContext, commitInlineCacheCursor, handleNativeGenerate, nativeCacheConfig, startLinkedRun, syncCacheCursor, restoreNativeCacheClaim, restoreNativeCacheState: (...args) => restoreNativeCacheState(...args), installNativeCacheState: () => installNativeCacheState(), setForgeRunner: fn => { runForgeGeneration = fn; } };\n})();",
     );
     assert.notEqual(instrumented, source);
     vm.runInContext(instrumented, context, { filename: "llm_prompt_studio_auto_loop.js" });
@@ -1973,24 +1973,14 @@ test("busy native Generate click reruns exactly once after the current run compl
 });
 
 
-test("fixed prompt overlap follows the shared Python/browser contract", () => {
-    const h = harness();
-    const cases = JSON.parse(fs.readFileSync(path.join(__dirname, "prompt_overlap_cases.json"), "utf8"));
-    for (const item of cases) {
-        assert.equal(h.test.removePromptOverlap(item.source, item.generated), item.expected, item.name);
-        assert.equal(h.test.composePrompt(item.source, item.generated, "replace"), item.generated.trim(), item.name);
-    }
-});
-
-
 test("fixed prompt composition preserves write modes and technical tokens", () => {
     const h = harness();
     const base = "(blue_eyes:1.35), <lora:fox:0.80>, 1girl";
     const generated = "blue eyes, <lora:fox:0.80>, 1girl, smiling";
-    assert.equal(h.test.composePrompt(base, generated, "append_end"), base + ", smiling");
-    assert.equal(h.test.composePrompt(base, generated, "append_start"), "smiling, " + base);
-    assert.equal(h.test.composePrompt(base, base, "append_end"), base);
-    assert.equal(h.test.composePrompt(base + ", {{LLM}}", generated, "marker", "{{LLM}}"), base + ", smiling");
+    assert.equal(h.test.composePrompt(base, generated, "append_end"), base + ", " + generated);
+    assert.equal(h.test.composePrompt(base, generated, "append_start"), generated + ", " + base);
+    assert.equal(h.test.composePrompt(base, base, "append_end"), base + ", " + base);
+    assert.equal(h.test.composePrompt(base + ", {{LLM}}", generated, "marker", "{{LLM}}"), base + ", " + generated);
     assert.throws(() => h.test.composePrompt(base, generated, "marker", "{{LLM}}"), /Prompt/);
     assert.equal(h.test.composePrompt(base, generated, "replace"), generated);
 });
@@ -1998,6 +1988,6 @@ test("fixed prompt composition preserves write modes and technical tokens", () =
 
 test("marker composition replaces all occurrences literally, including empty deltas", () => {
     const h = harness();
-    assert.equal(h.test.composePrompt("masterpiece, {{LLM}} / {{LLM}}", "masterpiece, $& cat", "marker"), "masterpiece, $& cat / $& cat");
+    assert.equal(h.test.composePrompt("masterpiece, {{LLM}} / {{LLM}}", "masterpiece, $& cat", "marker"), "masterpiece, masterpiece, $& cat / masterpiece, $& cat");
     assert.equal(h.test.composePrompt("{{LLM}} / {{LLM}}", "", "marker"), " / ");
 });

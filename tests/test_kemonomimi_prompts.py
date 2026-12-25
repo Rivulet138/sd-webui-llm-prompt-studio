@@ -233,7 +233,6 @@ class KemonomimiPromptTests(unittest.TestCase):
         source = generated.call_args.args[0]
         self.assertTrue(source.startswith("FIXED PROMPT (SOURCE CONTEXT):\nfox ears, white hair\n\nINLINE VARIATION REQUEST:\n"))
         self.assertIn(self.inspiration_api().KEMONOMIMI_TEMPLATE, source)
-        self.assertFalse(generated.call_args.kwargs["inline_delta"])
         recipe.assert_not_called()
         schedule.assert_not_called()
         self.assertIn("失败 0", results[-1])
