@@ -7,9 +7,9 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from contextlib import closing, contextmanager
 from pathlib import Path
-from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from prompt_studio_core import StudioDB, build_provider_request, process_tags
@@ -21,20 +21,6 @@ class CoreReviewFixTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.db = StudioDB(self.root / "prompt_studio.db")
-
-    def write_import(self, records, suffix):
-        path = self.root / f"import{suffix}"
-        if suffix == ".json":
-            path.write_text(json.dumps(records), encoding="utf-8")
-        else:
-            with path.open("w", encoding="utf-8-sig", newline="") as handle:
-                writer = csv.DictWriter(handle, fieldnames=list(records[0]))
-                writer.writeheader()
-                writer.writerows(records)
-        return path
-
-    def sourced(self, **changes):
-        return {"prompt": "cat, red_hair", "source_kind": "ranbooru", "source_ref": "danbooru:17:tags", **changes}
 
     def seed_ids(self, count=130):
         return self.db.save_prompts_batch([{"prompt": f"prompt {index}"} for index in range(count)])["ids"]
@@ -53,72 +39,29 @@ class CoreReviewFixTests(unittest.TestCase):
         with patch.object(db, "_connection", connection):
             yield
 
-    def test_json_csv_roundtrip_preserves_source_and_resets_untrusted_score_metadata(self):
-        source_id = self.db.save_prompt("cat", score=99, score_source="llm", score_reason="verified",
-                                        score_model="test", source_kind="ranbooru", source_ref="17:tags")
-        for fmt in ("json", "csv"):
-            with self.subTest(fmt=fmt):
-                target = StudioDB(self.root / f"target_{fmt}.db")
-                path = self.db.export_records(fmt, ids=[source_id])
-                result = target.import_records(path)
-                record = target.get_prompt(result["ids"][0])
-                self.assertEqual((record["source_kind"], record["source_ref"]), ("ranbooru", "17:tags"))
-                self.assertEqual((record["score_source"], record["score_reason"], record["score_model"]), ("manual", "", ""))
-                self.assertEqual(target.import_records(path)["duplicates"], 1)
+    def write_import(self, records, suffix):
+        path = self.root / f"import{suffix}"
+        if suffix == ".json":
+            path.write_text(json.dumps(records), encoding="utf-8")
+        else:
+            with path.open("w", encoding="utf-8-sig", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=list(records[0]))
+                writer.writeheader()
+                writer.writerows(records)
+        return path
 
-    def test_distinct_sources_with_identical_content_are_preserved(self):
-        self.db.save_prompts_batch([{"prompt": "cat, red_hair"}])
-        result = self.db.save_prompts_batch([self.sourced(), self.sourced(source_ref="18:tags")])
-        self.assertEqual(result["inserted"], 2)
-        self.assertEqual({self.db.get_prompt(ident)["source_ref"] for ident in result["ids"]}, {"danbooru:17:tags", "18:tags"})
-
-    def test_source_identity_deduplicates_even_when_content_dedupe_disabled(self):
-        result = self.db.save_prompts_batch([self.sourced(), self.sourced()], dedupe=False)
-        self.assertEqual((result["inserted"], result["duplicates"]), (1, 1))
-        again = self.db.save_prompts_batch([self.sourced()], dedupe=False)
-        self.assertEqual((again["inserted"], again["duplicates"]), (0, 1))
-
-    def test_invalid_source_metadata_is_rejected_without_partial_import(self):
-        invalid = [
-            {"source_kind": "ranbooru"}, {"source_ref": "17"},
-            {"source_kind": "bad kind", "source_ref": "17"},
-            {"source_kind": "x" * 81, "source_ref": "17"},
-            {"source_kind": "ranbooru", "source_ref": "x" * 501},
-            {"source_kind": ["ranbooru"], "source_ref": "17"},
-            {"source_kind": "ranbooru", "source_ref": {"id": 17}},
-        ]
-        for suffix in (".json", ".csv"):
-            for fields in invalid:
-                # CSV cells are always strings; structured-type validation is JSON-only.
-                if suffix == ".csv" and any(not isinstance(value, str) for value in fields.values()):
-                    continue
-                with self.subTest(suffix=suffix, fields=fields):
-                    records = [{"prompt": "valid", "source_kind": "", "source_ref": ""},
-                               {"prompt": "invalid", "source_kind": "", "source_ref": "", **fields}]
-                    with self.assertRaisesRegex(ValueError, "source"):
-                        self.db.import_records(self.write_import(records, suffix))
-                    self.assertEqual(self.db.list_prompts(limit=None), [])
-
-    def test_conflicting_source_is_explicit_and_whole_batch_rolls_back(self):
-        self.db.save_prompts_batch([self.sourced()])
-        for suffix in (".json", ".csv"):
-            with self.subTest(suffix=suffix):
-                records = [self.sourced(prompt="another", source_ref="other"), self.sourced(prompt="changed")]
-                with self.assertRaisesRegex(ValueError, "[Cc]onflict.*ranbooru.*danbooru:17:tags"):
-                    self.db.import_records(self.write_import(records, suffix))
-                self.assertEqual([record["prompt"] for record in self.db.list_prompts(limit=None)], ["cat, red_hair"])
-
-    def test_conflicting_sources_within_one_batch_roll_back(self):
-        with self.assertRaisesRegex(ValueError, "[Cc]onflict.*ranbooru"):
-            self.db.save_prompts_batch([self.sourced(), self.sourced(prompt="changed")])
-        self.assertEqual(self.db.list_prompts(limit=None), [])
-
-    def test_imported_sources_can_be_updated_by_existing_sync(self):
-        path = self.write_import([self.sourced()], ".json")
-        ident = self.db.import_records(path)["ids"][0]
-        result = self.db.sync_external_prompts([self.sourced(prompt="changed")])
-        self.assertEqual((result["inserted"], result["updated"], result["ids"]), (0, 1, [ident]))
-        self.assertEqual(self.db.get_prompt(ident)["prompt"], "changed")
+    def test_prompt_cache_schema_excludes_retired_metadata_fields(self):
+        with self.db._connection() as conn:
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(prompts)")}
+        self.assertEqual(columns, {
+            "id", "prompt", "output_mode", "base_model", "tags", "content_hash",
+            "created_at", "updated_at",
+        })
+        ident = self.db.save_prompt("cat, red_hair")
+        record = self.db.get_prompt(ident)
+        self.assertEqual(record["prompt"], "cat, red_hair")
+        self.assertFalse({"negative_prompt", "score", "score_source", "score_reason",
+                          "score_model", "source_kind", "source_ref"} & record.keys())
 
     def test_backup_retention_is_per_database_and_leaves_legacy_files(self):
         processed = StudioDB(self.root / "processed_prompt_cache.db")

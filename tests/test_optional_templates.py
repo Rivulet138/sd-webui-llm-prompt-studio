@@ -178,7 +178,6 @@ class BatchOptionalTemplateTests(unittest.TestCase):
                     random=batch.api.random,
                     _parse_batch_sources=lambda value: ([], {}),
                     _normalize_generation_count=int,
-                    _source_duplication=lambda sources: (sources, {}),
                     _is_kemonimimi_request=lambda *args: False,
                 )
                 builder = Mock(wraps=sources_api._build_inspiration_sources)

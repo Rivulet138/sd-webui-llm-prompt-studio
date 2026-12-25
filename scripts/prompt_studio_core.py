@@ -614,44 +614,23 @@ def load_ranbooru_cache(
     finally:
         connection.close()
 
-    database_key = hashlib.sha256(os.path.normcase(str(path)).encode("utf-8")).hexdigest()[:16]
-    records, invalid_source_refs, natural_available, stale_natural = [], [], 0, 0
+    records, natural_available, stale_natural = [], 0, 0
     for raw_row in rows:
         row = dict(raw_row)
         tags_prompt = str(row.get("tags_prompt") or row.get("tags_raw") or row.get("tags") or "").strip()
         if not tags_prompt:
             continue
-        source_id = str(row.get("id") or hashlib.sha256(tags_prompt.encode("utf-8")).hexdigest()[:16])
-        try:
-            source_score = int(float(row.get("score") or 0))
-        except (TypeError, ValueError, OverflowError):
-            source_score = 0
-        rating = str(row.get("rating") or "")
-        common = {
-            "negative_prompt": "",
-            "score": 0,
-            "score_source": "unrated",
-            "score_reason": f"从 Ranbooru 同步（源评分 {source_score}，分级 {rating or '未知'}）；待手动评分",
-            "score_model": "",
-            "tags": tags_prompt,
-            "source_kind": "ranbooru",
-            "_ranbooru_id": source_id,
-            "_ranbooru_score": source_score,
-            "_ranbooru_rating": rating,
-        }
+        common = {"tags": tags_prompt}
         if mode in {"tags", "both"}:
             records.append({
                 **common,
                 "prompt": tags_prompt,
                 "output_mode": tag_output_mode,
                 "base_model": tag_base_model,
-                "source_ref": f"ranbooru:{database_key}:{source_id}:tags",
-                "_ranbooru_variant": "tags",
             })
 
         natural_prompt = str(row.get("natural_prompt") or "").strip()
         natural_hash = str(row.get("natural_source_hash") or "").strip()
-        natural_ref = f"ranbooru:{database_key}:{source_id}:natural"
         if natural_prompt and natural_hash and natural_hash != hashlib.sha256(tags_prompt.encode("utf-8")).hexdigest():
             natural_prompt = ""
             stale_natural += 1
@@ -663,11 +642,7 @@ def load_ranbooru_cache(
                     "prompt": natural_prompt,
                     "output_mode": natural_output_mode,
                     "base_model": natural_base_model,
-                    "source_ref": natural_ref,
-                    "_ranbooru_variant": "natural",
                 })
-        elif mode in {"natural", "both"}:
-            invalid_source_refs.append(natural_ref)
 
     return {
         "path": str(path),
@@ -676,7 +651,6 @@ def load_ranbooru_cache(
         "mapped_records": len(records),
         "natural_available": natural_available,
         "stale_natural": stale_natural,
-        "invalid_source_refs": invalid_source_refs,
         "truncated": total_sources > len(rows),
         "records": records,
     }
@@ -735,13 +709,30 @@ class StudioDB:
 
     def _initialize(self):
         with self.lock, self._connection() as conn:
+            existing = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='prompts'"
+            ).fetchone()
+            if existing:
+                columns = {row["name"] for row in conn.execute("PRAGMA table_info(prompts)").fetchall()}
+                legacy_columns = {
+                    "negative_prompt", "score", "score_source", "score_reason", "score_model",
+                    "source_kind", "source_ref",
+                }
+                if not {"prompt", "output_mode", "base_model", "tags", "content_hash", "created_at", "updated_at"}.issubset(columns) or columns & legacy_columns:
+                    # The prompt cache schema is intentionally destructive. The user
+                    # opted out of historical compatibility, so old records and fields
+                    # are removed once when this version first opens the database.
+                    conn.execute("DROP TABLE prompts")
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS prompts (
-                    id INTEGER PRIMARY KEY, prompt TEXT NOT NULL, negative_prompt TEXT DEFAULT '',
-                    output_mode TEXT DEFAULT 'Danbooru Tags', base_model TEXT DEFAULT '', score REAL DEFAULT 0,
-                    score_source TEXT DEFAULT 'manual', score_reason TEXT DEFAULT '', score_model TEXT DEFAULT '',
-                    tags TEXT DEFAULT '', source_kind TEXT DEFAULT '', source_ref TEXT DEFAULT '',
-                    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+                    id INTEGER PRIMARY KEY,
+                    prompt TEXT NOT NULL,
+                    output_mode TEXT DEFAULT 'Danbooru Tags',
+                    base_model TEXT DEFAULT '',
+                    tags TEXT DEFAULT '',
+                    content_hash TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS wildcard_files (
                     path TEXT PRIMARY KEY, modified_at REAL NOT NULL, terms_json TEXT NOT NULL
@@ -781,35 +772,15 @@ class StudioDB:
                 conn.execute("ALTER TABLE server_queue_jobs ADD COLUMN images_json TEXT NOT NULL DEFAULT '[]'")
             if "claim_token" not in server_queue_columns:
                 conn.execute("ALTER TABLE server_queue_jobs ADD COLUMN claim_token TEXT NOT NULL DEFAULT ''")
-            columns = {row["name"] for row in conn.execute("PRAGMA table_info(prompts)").fetchall()}
-            if "content_hash" not in columns:
-                conn.execute("ALTER TABLE prompts ADD COLUMN content_hash TEXT DEFAULT ''")
-            if "score_source" not in columns:
-                conn.execute("ALTER TABLE prompts ADD COLUMN score_source TEXT DEFAULT 'manual'")
-            if "score_reason" not in columns:
-                conn.execute("ALTER TABLE prompts ADD COLUMN score_reason TEXT DEFAULT ''")
-            if "score_model" not in columns:
-                conn.execute("ALTER TABLE prompts ADD COLUMN score_model TEXT DEFAULT ''")
-            if "source_kind" not in columns:
-                conn.execute("ALTER TABLE prompts ADD COLUMN source_kind TEXT DEFAULT ''")
-            if "source_ref" not in columns:
-                conn.execute("ALTER TABLE prompts ADD COLUMN source_ref TEXT DEFAULT ''")
-            rows = conn.execute("SELECT * FROM prompts WHERE content_hash IS NULL OR content_hash='' ").fetchall()
-            for row in rows:
-                record = dict(row)
-                conn.execute("UPDATE prompts SET content_hash=? WHERE id=?", (self._record_hash(record), record["id"]))
+            conn.execute("DROP INDEX IF EXISTS idx_prompts_score_updated")
+            conn.execute("DROP INDEX IF EXISTS idx_prompts_external_source")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_prompts_content_hash ON prompts(content_hash)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_prompts_score_updated ON prompts(score DESC, updated_at DESC)")
-            conn.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS idx_prompts_external_source "
-                "ON prompts(source_kind, source_ref) WHERE source_kind != '' AND source_ref != ''"
-            )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_server_queue_batch_position ON server_queue_jobs(batch_id, position)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_server_queue_status_updated ON server_queue_jobs(status, updated_at)")
-
+            conn.execute("DELETE FROM settings WHERE key IN ('prompt_diversity_memory_v1', 'prompt_similarity_v1')")
     @staticmethod
     def _record_hash(record: dict[str, Any]) -> str:
-        fields = ["prompt", "negative_prompt", "output_mode", "base_model", "tags"]
+        fields = ["prompt", "output_mode", "base_model", "tags"]
         normalized = "\x1f".join(str(record.get(field) or "").strip() for field in fields)
         return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
@@ -1085,104 +1056,61 @@ class StudioDB:
         return expired + cursor.rowcount
 
     def save_prompt(
-        self, prompt: str, negative: str = "", output_mode: str = "", base_model: str = "", score: float = 0,
-        tags: str = "", record_id: int | None = None, score_source: str = "manual", score_reason: str = "",
-        score_model: str = "", source_kind: str | None = None, source_ref: str | None = None,
-        dedupe: bool = False,
+        self, prompt: str, output_mode: str = "", base_model: str = "", tags: str = "",
+        record_id: int | None = None, dedupe: bool = False,
     ) -> int:
         now = int(time.time())
-        record = {"prompt": prompt, "negative_prompt": negative, "output_mode": output_mode, "base_model": base_model, "tags": tags}
+        record = {
+            "prompt": str(prompt or "").strip(),
+            "output_mode": str(output_mode or "").strip(),
+            "base_model": str(base_model or "").strip(),
+            "tags": str(tags or "").strip(),
+        }
+        if not record["prompt"]:
+            raise ValueError("提示词不能为空")
         content_hash = self._record_hash(record)
         with self.lock, self._connection() as conn:
-            if not record_id and source_kind and source_ref:
+            if not record_id and dedupe:
                 existing = conn.execute(
-                    "SELECT id FROM prompts WHERE source_kind=? AND source_ref=? LIMIT 1",
-                    (str(source_kind), str(source_ref)),
-                ).fetchone()
-                record_id = int(existing["id"]) if existing else None
-            if not record_id and dedupe and not (source_kind and source_ref):
-                existing = conn.execute(
-                    "SELECT id FROM prompts WHERE content_hash=? LIMIT 1",
-                    (content_hash,),
+                    "SELECT id FROM prompts WHERE content_hash=? LIMIT 1", (content_hash,)
                 ).fetchone()
                 if existing:
-                    existing_id = int(existing["id"])
-                    if score_source == "llm":
-                        conn.execute(
-                            "UPDATE prompts SET score=?, score_source='llm', score_reason=?, score_model=?, updated_at=? WHERE id=?",
-                            (score, score_reason, score_model, now, existing_id),
-                        )
-                    return existing_id
+                    return int(existing["id"])
             if record_id:
-                if source_kind is None and source_ref is None:
-                    conn.execute(
-                        "UPDATE prompts SET prompt=?, negative_prompt=?, output_mode=?, base_model=?, score=?, score_source=?, score_reason=?, score_model=?, tags=?, content_hash=?, updated_at=? WHERE id=?",
-                        (prompt, negative, output_mode, base_model, score, score_source, score_reason, score_model, tags, content_hash, now, record_id),
-                    )
-                else:
-                    conn.execute(
-                        "UPDATE prompts SET prompt=?, negative_prompt=?, output_mode=?, base_model=?, score=?, score_source=?, score_reason=?, score_model=?, tags=?, source_kind=?, source_ref=?, content_hash=?, updated_at=? WHERE id=?",
-                        (
-                            prompt, negative, output_mode, base_model, score, score_source, score_reason, score_model,
-                            tags, str(source_kind or ""), str(source_ref or ""), content_hash, now, record_id,
-                        ),
-                    )
-                return record_id
+                conn.execute(
+                    "UPDATE prompts SET prompt=?, output_mode=?, base_model=?, tags=?, content_hash=?, updated_at=? WHERE id=?",
+                    (record["prompt"], record["output_mode"], record["base_model"], record["tags"], content_hash, now, int(record_id)),
+                )
+                return int(record_id)
             cursor = conn.execute(
-                "INSERT INTO prompts(prompt, negative_prompt, output_mode, base_model, score, score_source, score_reason, score_model, tags, source_kind, source_ref, content_hash, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    prompt, negative, output_mode, base_model, score, score_source, score_reason, score_model, tags,
-                    str(source_kind or ""), str(source_ref or ""), content_hash, now, now,
-                ),
+                "INSERT INTO prompts(prompt, output_mode, base_model, tags, content_hash, created_at, updated_at) VALUES(?,?,?,?,?,?,?)",
+                (record["prompt"], record["output_mode"], record["base_model"], record["tags"], content_hash, now, now),
             )
             return int(cursor.lastrowid)
 
     def save_prompts_batch(
-        self, records: Iterable[dict[str, Any]], dedupe: bool = True, trust_score_metadata: bool = False,
+        self, records: Iterable[dict[str, Any]], dedupe: bool = True,
         preserve_prompt_text: bool = False,
     ) -> dict[str, Any]:
         prepared = []
         now = int(time.time())
         for item in records:
-            # Imports preserve identity without silently sanitizing distinct sources
-            # into the same key. Explicit external sync remains the update path.
-            source_kind = item.get("source_kind")
-            source_ref = item.get("source_ref")
-            if source_kind is None:
-                source_kind = ""
-            if source_ref is None:
-                source_ref = ""
-            if not isinstance(source_kind, str) or not isinstance(source_ref, str):
-                raise ValueError("source_kind and source_ref must be strings")
-            source_kind, source_ref = source_kind.strip(), source_ref.strip()
-            if bool(source_kind) != bool(source_ref):
-                raise ValueError("source_kind and source_ref must be supplied together")
-            if source_kind and not re.fullmatch(r"[a-zA-Z0-9_.-]{1,80}", source_kind):
-                raise ValueError("Invalid source_kind: expected 1-80 letters, digits, _, . or -")
-            if len(source_ref) > 500:
-                raise ValueError("source_ref exceeds 500 characters")
+            prompt = str(item.get("prompt") or "")
+            if not preserve_prompt_text:
+                prompt = prompt.strip()
+            if not prompt.strip():
+                continue
             record = {
-                "source_kind": source_kind,
-                "source_ref": source_ref,
-                "prompt": str(item.get("prompt") or ""),
-                "negative_prompt": str(item.get("negative_prompt") or item.get("negative") or "").strip(),
-                "output_mode": str(item.get("output_mode") or "Danbooru Tags"),
-                "base_model": str(item.get("base_model") or ""),
-                "score": float(item.get("score") or 0),
-                "score_source": str(item.get("score_source") or "manual") if trust_score_metadata else "manual",
-                "score_reason": str(item.get("score_reason") or "")[:1000] if trust_score_metadata else "",
-                "score_model": str(item.get("score_model") or "")[:200] if trust_score_metadata else "",
+                "prompt": prompt,
+                "output_mode": str(item.get("output_mode") or "Danbooru Tags").strip(),
+                "base_model": str(item.get("base_model") or "").strip(),
                 "tags": str(item.get("tags") or item.get("source_tags") or "").strip(),
                 "created_at": int(item.get("created_at") or now),
                 "updated_at": now,
             }
-            if not record["prompt"].strip():
-                continue
-            if not preserve_prompt_text:
-                record["prompt"] = record["prompt"].strip()
             record["content_hash"] = self._record_hash(record)
             prepared.append(record)
-        inserted, duplicates, updated, ids = 0, 0, 0, []
+        inserted, duplicates, ids = 0, 0, []
         seen = set()
         with self.lock, self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1192,139 +1120,33 @@ class StudioDB:
                 for offset in range(0, len(hashes), 500):
                     chunk = hashes[offset:offset + 500]
                     placeholders = ",".join("?" for _ in chunk)
-                    existing.update(row[0] for row in conn.execute(f"SELECT content_hash FROM prompts WHERE content_hash IN ({placeholders})", chunk))
+                    existing.update(row[0] for row in conn.execute(
+                        f"SELECT content_hash FROM prompts WHERE content_hash IN ({placeholders})", chunk
+                    ))
             for record in prepared:
-                content_hash = record["content_hash"]
-                if record["source_kind"]:
-                    # Match sync_external_prompts' source-key identity, but require
-                    # an explicit sync to overwrite a source with changed content.
-                    source = conn.execute(
-                        "SELECT id, content_hash FROM prompts WHERE source_kind=? AND source_ref=? LIMIT 1",
-                        (record["source_kind"], record["source_ref"]),
-                    ).fetchone()
-                    if source:
-                        if source["content_hash"] != content_hash:
-                            raise ValueError(
-                                f"Conflicting source content: {record['source_kind']} / {record['source_ref']}"
-                            )
-                        duplicates += 1
-                        if record["score_source"] == "llm":
-                            cursor = conn.execute(
-                                "UPDATE prompts SET score=?, score_source='llm', score_reason=?, score_model=?, updated_at=? WHERE id=?",
-                                (record["score"], record["score_reason"], record["score_model"], now, source["id"]),
-                            )
-                            updated += cursor.rowcount
-                        continue
-                elif dedupe and (content_hash in existing or content_hash in seen):
+                if dedupe and (record["content_hash"] in existing or record["content_hash"] in seen):
                     duplicates += 1
-                    if record["score_source"] == "llm":
-                        cursor = conn.execute(
-                            "UPDATE prompts SET score=?, score_source='llm', score_reason=?, score_model=?, updated_at=? WHERE content_hash=?",
-                            (record["score"], record["score_reason"], record["score_model"], now, content_hash),
-                        )
-                        updated += cursor.rowcount
+                    row = conn.execute(
+                        "SELECT id FROM prompts WHERE content_hash=? LIMIT 1", (record["content_hash"],)
+                    ).fetchone()
+                    if row:
+                        ids.append(int(row["id"]))
+                    seen.add(record["content_hash"])
                     continue
                 cursor = conn.execute(
-                    "INSERT INTO prompts(prompt, negative_prompt, output_mode, base_model, score, score_source, score_reason, score_model, tags, source_kind, source_ref, content_hash, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    tuple(record[field] for field in ["prompt", "negative_prompt", "output_mode", "base_model", "score", "score_source", "score_reason", "score_model", "tags", "source_kind", "source_ref", "content_hash", "created_at", "updated_at"]),
+                    "INSERT INTO prompts(prompt, output_mode, base_model, tags, content_hash, created_at, updated_at) VALUES(?,?,?,?,?,?,?)",
+                    tuple(record[field] for field in ("prompt", "output_mode", "base_model", "tags", "content_hash", "created_at", "updated_at")),
                 )
                 inserted += 1
                 ids.append(int(cursor.lastrowid))
-                seen.add(content_hash)
-        return {"requested": len(prepared), "inserted": inserted, "duplicates": duplicates, "updated": updated, "ids": ids}
-
-    def sync_external_prompts(self, records: Iterable[dict[str, Any]]) -> dict[str, Any]:
-        prepared = {}
-        now = int(time.time())
-        for item in records:
-            source_kind = re.sub(r"[^a-zA-Z0-9_.-]+", "", str(item.get("source_kind") or ""))[:80]
-            source_ref = str(item.get("source_ref") or "").strip()[:500]
-            prompt = str(item.get("prompt") or "").strip()
-            if not source_kind or not source_ref or not prompt:
-                continue
-            record = {
-                "prompt": prompt,
-                "negative_prompt": str(item.get("negative_prompt") or item.get("negative") or "").strip(),
-                "output_mode": str(item.get("output_mode") or "Danbooru Tags"),
-                "base_model": str(item.get("base_model") or ""),
-                "tags": str(item.get("tags") or item.get("source_tags") or "").strip(),
-                "source_kind": source_kind,
-                "source_ref": source_ref,
-                "score_reason": str(item.get("score_reason") or "Imported external prompt; LLM evaluation required")[:1000],
-            }
-            record["content_hash"] = self._record_hash(record)
-            prepared[(source_kind, source_ref)] = record
-
-        inserted, updated, unchanged, ids = 0, 0, 0, []
-        with self.lock, self._connection() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            for record in prepared.values():
-                existing = conn.execute(
-                    "SELECT * FROM prompts WHERE source_kind=? AND source_ref=? LIMIT 1",
-                    (record["source_kind"], record["source_ref"]),
-                ).fetchone()
-                if existing:
-                    record_id = int(existing["id"])
-                    fields = ("prompt", "negative_prompt", "output_mode", "base_model", "tags")
-                    if all(str(existing[field] or "") == str(record[field] or "") for field in fields):
-                        unchanged += 1
-                        ids.append(record_id)
-                        continue
-                    conn.execute(
-                        "UPDATE prompts SET prompt=?, negative_prompt=?, output_mode=?, base_model=?, score=0, score_source='unrated', score_reason=?, score_model='', tags=?, content_hash=?, updated_at=? WHERE id=?",
-                        (
-                            record["prompt"], record["negative_prompt"], record["output_mode"],
-                            record["base_model"], record["score_reason"], record["tags"],
-                            record["content_hash"], now, record_id,
-                        ),
-                    )
-                    updated += 1
-                    ids.append(record_id)
-                    continue
-                cursor = conn.execute(
-                    "INSERT INTO prompts(prompt, negative_prompt, output_mode, base_model, score, score_source, score_reason, score_model, tags, source_kind, source_ref, content_hash, created_at, updated_at) VALUES(?,?,?,?,0,'unrated',?,'',?,?,?,?,?,?)",
-                    (
-                        record["prompt"], record["negative_prompt"], record["output_mode"], record["base_model"],
-                        record["score_reason"], record["tags"], record["source_kind"], record["source_ref"],
-                        record["content_hash"], now, now,
-                    ),
-                )
-                inserted += 1
-                ids.append(int(cursor.lastrowid))
-        return {
-            "requested": len(prepared), "inserted": inserted, "updated": updated,
-            "unchanged": unchanged, "ids": ids,
-        }
-
-    def invalidate_external_prompts(
-        self, source_kind: str, source_refs: Iterable[str], reason: str = "External source is stale",
-    ) -> int:
-        refs = sorted({str(item or "").strip()[:500] for item in source_refs if str(item or "").strip()})
-        if not source_kind or not refs:
-            return 0
-        updated = 0
-        now = int(time.time())
-        reason_text = str(reason or "External source is stale")[:1000]
-        with self.lock, self._connection() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            for offset in range(0, len(refs), 500):
-                chunk = refs[offset:offset + 500]
-                placeholders = ",".join("?" for _ in chunk)
-                cursor = conn.execute(
-                    f"UPDATE prompts SET score=0, score_source='unrated', score_reason=?, score_model='', updated_at=? "
-                    f"WHERE source_kind=? AND source_ref IN ({placeholders}) "
-                    "AND (COALESCE(score, 0) != 0 OR COALESCE(score_source, '') != 'unrated' "
-                    "OR COALESCE(score_reason, '') != ? OR COALESCE(score_model, '') != '')",
-                    (reason_text, now, str(source_kind), *chunk, reason_text),
-                )
-                updated += cursor.rowcount
-        return updated
+                seen.add(record["content_hash"])
+        return {"requested": len(prepared), "inserted": inserted, "duplicates": duplicates, "updated": 0, "ids": ids}
 
     @staticmethod
-    def _prompt_filter_clause(query="", min_score=0, output_mode="", base_model=""):
+    def _prompt_filter_clause(query="", output_mode="", base_model=""):
         clauses, params = [], []
-        if query.strip():
-            search = " ".join(query.strip().replace("_", " ").split())
+        if str(query or "").strip():
+            search = " ".join(str(query).strip().replace("_", " ").split())
             numbers = {
                 "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
                 "six": "6", "seven": "7", "eight": "8", "nine": "9",
@@ -1342,24 +1164,19 @@ class StudioDB:
             )
             search_clauses = []
             for variant in dict.fromkeys((search, tag_search, natural_search)):
-                search_clauses.append("(prompt LIKE ? OR negative_prompt LIKE ? OR tags LIKE ? OR source_kind LIKE ? OR source_ref LIKE ?)")
+                search_clauses.append("(prompt LIKE ? OR tags LIKE ? OR output_mode LIKE ? OR base_model LIKE ?)")
                 needle = "%" + "%".join(variant.split()) + "%"
-                params.extend([needle] * 5)
+                params.extend([needle] * 4)
             clauses.append("(" + " OR ".join(search_clauses) + ")")
-        if float(min_score or 0) > 0:
-            clauses.append("score>=?")
-            params.append(float(min_score))
         if str(output_mode or "").strip():
             clauses.append("output_mode=?")
             params.append(str(output_mode).strip())
         if str(base_model or "").strip():
             clauses.append("base_model=?")
             params.append(str(base_model).strip())
-        where = "WHERE " + " AND ".join(clauses) if clauses else ""
-        return where, params
-
-    def count_prompts(self, query="", min_score=0, output_mode="", base_model="") -> int:
-        where, params = self._prompt_filter_clause(query, min_score, output_mode, base_model)
+        return ("WHERE " + " AND ".join(clauses)) if clauses else "", params
+    def count_prompts(self, query="", output_mode="", base_model="") -> int:
+        where, params = self._prompt_filter_clause(query, output_mode, base_model)
         with self.lock, self._connection() as conn:
             return int(conn.execute(f"SELECT COUNT(*) FROM prompts {where}", params).fetchone()[0])
 
@@ -1367,12 +1184,11 @@ class StudioDB:
         self,
         query: str = "",
         limit: int | None = 200,
-        min_score: float = 0,
         output_mode: str = "",
         base_model: str = "",
         offset: int = 0,
     ) -> list[dict[str, Any]]:
-        where, params = self._prompt_filter_clause(query, min_score, output_mode, base_model)
+        where, params = self._prompt_filter_clause(query, output_mode, base_model)
         page_limit = -1 if limit is None else max(1, min(limit, 1000))
         page_offset = max(0, int(offset))
         with self.lock, self._connection() as conn:
@@ -1416,7 +1232,7 @@ class StudioDB:
         return records
 
     def edit_prompts(self, snapshot, field, operation, find, value) -> int:
-        fields = {"prompt", "negative_prompt", "tags", "output_mode", "base_model"}
+        fields = {"prompt", "tags", "output_mode", "base_model"}
         if field not in fields or operation not in {"replace", "append", "prepend", "set"}:
             raise ValueError("无效的修改字段或操作")
         if operation == "replace" and not find:
@@ -1428,8 +1244,7 @@ class StudioDB:
                 row = conn.execute("SELECT * FROM prompts WHERE id=?", (original["id"],)).fetchone()
                 if row is None or any(row[key] != original[key] for key in fields):
                     raise ValueError("预览中的记录已变化或被删除，请重新预览")
-                record = dict(row)
-                before = str(record[field] or "")
+                before = str(row[field] or "")
                 after = (before.replace(find, value) if operation == "replace" else
                          before + value if operation == "append" else
                          value + before if operation == "prepend" else value)
@@ -1437,18 +1252,14 @@ class StudioDB:
                     raise ValueError("修改后的正向提示词不能为空")
                 if before == after:
                     continue
+                record = dict(row)
                 record[field] = after
-                score_update = (
-                    ", score=0, score_source='unrated', score_reason='', score_model=''"
-                    if record["score_source"] == "llm" else ""
-                )
                 conn.execute(
-                    f"UPDATE prompts SET {field}=?, content_hash=?, updated_at=?{score_update} WHERE id=?",
+                    f"UPDATE prompts SET {field}=?, content_hash=?, updated_at=? WHERE id=?",
                     (after, self._record_hash(record), int(time.time()), record["id"]),
                 )
                 changed += 1
         return changed
-
     def get_prompt(self, record_id: int) -> dict[str, Any] | None:
         with self.lock, self._connection() as conn:
             row = conn.execute("SELECT * FROM prompts WHERE id=?", (record_id,)).fetchone()
@@ -1597,34 +1408,33 @@ class StudioDB:
                 return 0
             payload = json.loads(journal["records_json"])
             restored = 0
+            fields = ["id", "prompt", "output_mode", "base_model", "tags", "content_hash", "created_at", "updated_at"]
             for record in payload.get("records", []):
                 record = dict(record)
-                if record.get("source_kind") and record.get("source_ref"):
-                    source_exists = conn.execute(
-                        "SELECT 1 FROM prompts WHERE source_kind=? AND source_ref=? LIMIT 1",
-                        (record["source_kind"], record["source_ref"]),
-                    ).fetchone()
-                    if source_exists:
-                        record["source_kind"] = ""
-                        record["source_ref"] = ""
-                fields = ["id", "prompt", "negative_prompt", "output_mode", "base_model", "score", "score_source", "score_reason", "score_model", "tags", "source_kind", "source_ref", "content_hash", "created_at", "updated_at"]
+                values = tuple(record.get(field) for field in fields)
                 try:
-                    conn.execute(f"INSERT INTO prompts({','.join(fields)}) VALUES({','.join('?' for _ in fields)})", tuple(record.get(field) for field in fields))
+                    conn.execute(
+                        f"INSERT INTO prompts({','.join(fields)}) VALUES({','.join('?' for _ in fields)})", values
+                    )
                 except sqlite3.IntegrityError:
-                    fields = fields[1:]
-                    conn.execute(f"INSERT INTO prompts({','.join(fields)}) VALUES({','.join('?' for _ in fields)})", tuple(record.get(field) for field in fields))
+                    fields_without_id = fields[1:]
+                    conn.execute(
+                        f"INSERT INTO prompts({','.join(fields_without_id)}) VALUES({','.join('?' for _ in fields_without_id)})", values[1:]
+                    )
                 restored += 1
             conn.execute("DELETE FROM deletion_journal WHERE id=?", (journal["id"],))
         return restored
-
-    def export_records(self, file_format: str = "json", directory: Path | None = None, ids: Iterable[int] | None = None) -> str:
-        file_format = file_format.lower()
+    def export_records(
+        self, file_format: str = "json", directory: Path | None = None,
+        ids: Iterable[int] | None = None,
+    ) -> str:
+        file_format = str(file_format or "json").lower()
         if file_format not in {"json", "csv"}:
             raise ValueError("Unsupported export format")
         export_dir = Path(directory or (self.path.parent / "exports"))
         export_dir.mkdir(parents=True, exist_ok=True)
         path = export_dir / f"prompt_cache_{time.strftime('%Y%m%d_%H%M%S')}_{time.time_ns()}.{file_format}"
-        selected_ids = sorted({int(item) for item in ids or []})
+        selected_ids = sorted({int(item) for item in (ids or [])})
         with self.lock, self._connection() as conn:
             if selected_ids:
                 conn.execute("BEGIN")
@@ -1633,15 +1443,15 @@ class StudioDB:
                 for offset in range(0, len(selected_ids), chunk_size):
                     chunk = selected_ids[offset:offset + chunk_size]
                     placeholders = ",".join("?" for _ in chunk)
-                    records.extend(dict(row) for row in conn.execute(f"SELECT * FROM prompts WHERE id IN ({placeholders}) ORDER BY id", chunk).fetchall())
+                    records.extend(dict(row) for row in conn.execute(
+                        f"SELECT * FROM prompts WHERE id IN ({placeholders}) ORDER BY id", chunk
+                    ).fetchall())
             else:
                 records = [dict(row) for row in conn.execute("SELECT * FROM prompts ORDER BY id").fetchall()]
-        for record in records:
-            record.pop("visible_position", None)
+        fields = ["prompt", "output_mode", "base_model", "tags", "created_at", "updated_at"]
         if file_format == "json":
             path.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
         else:
-            fields = ["prompt", "negative_prompt", "output_mode", "base_model", "score", "score_source", "score_reason", "score_model", "tags", "source_kind", "source_ref", "created_at", "updated_at"]
             with path.open("w", encoding="utf-8-sig", newline="") as handle:
                 writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
                 writer.writeheader()

@@ -37,10 +37,10 @@ class CandidateQualityTests(unittest.TestCase):
         )
         self.assertNotEqual(score, float("-inf"))
 
-    def test_missing_lora_and_compact_trigger_are_rejected(self):
+    def test_technical_token_presence_is_checked_by_generation_kernel(self):
         api = quality_api()
         source = "FIXED PROMPT (IMMUTABLE):\nfox_maid, <lora:foxStyle:0.8>"
-        self.assertEqual(api._prompt_quality_score(source, "fox_maid", "Danbooru Tags"), float("-inf"))
+        self.assertTrue(math.isfinite(api._prompt_quality_score(source, "fox_maid", "Danbooru Tags")))
         self.assertNotEqual(
             api._prompt_quality_score(source, "fox_maid, <lora:foxStyle:0.8>", "Danbooru Tags"),
             float("-inf"),
@@ -50,16 +50,10 @@ class CandidateQualityTests(unittest.TestCase):
         api = quality_api()
         self.assertTrue(math.isfinite(api._prompt_quality_score("", "unknown custom concept", "Danbooru Tags")))
 
-    def test_canonical_alias_duplicates_are_rejected_before_cleanup(self):
+    def test_duplicate_decisions_are_left_to_the_llm(self):
         api = quality_api()
-        self.assertEqual(
-            api._prompt_quality_score("", "1girl, sole_female", "Danbooru Tags"),
-            float("-inf"),
-        )
-        self.assertEqual(
-            api._prompt_quality_score("", "red hair, red_hair", "Danbooru Tags"),
-            float("-inf"),
-        )
+        self.assertTrue(math.isfinite(api._prompt_quality_score("", "1girl, sole_female", "Danbooru Tags")))
+        self.assertTrue(math.isfinite(api._prompt_quality_score("", "red hair, red_hair", "Danbooru Tags")))
 
     def test_examples_are_escaped_and_labeled_as_inert_reference(self):
         system = build_system_prompt(
@@ -97,7 +91,6 @@ class GenerationKernelQualityTests(unittest.TestCase):
             credentials=Credentials, call_llm=call_llm,
             build_user_message=lambda value: value, coerce_bool=bool,
             fallback_request_kwargs=lambda connection: {},
-            worst_content_similarity=lambda candidate, context, source: 0.0,
             candidate_quality=quality,
         )
         return result, calls

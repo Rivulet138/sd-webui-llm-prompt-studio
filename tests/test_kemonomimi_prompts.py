@@ -37,7 +37,6 @@ class KemonomimiPromptTests(unittest.TestCase):
             DB=self.db, random=random,
             LOGGER=__import__("logging").getLogger("kemonomimi-test"),
             _sample_lexicon_terms_impl=sample_terms,
-            _source_duplication=self.api._source_duplication,
         )
 
     def test_request_detection_handles_tags_and_does_not_classify_every_girl(self):
@@ -177,7 +176,7 @@ class KemonomimiPromptTests(unittest.TestCase):
         inspiration = self.inspiration_api()
         api = ui_functions(
             "_generate_auto_loop", "_inline_generate", "_batch_generate",
-            constants=("INLINE_DELTA_DIRECTIVE",),
+            constants=("INLINE_PROMPT_DECISION_DIRECTIVE",),
             DB=self.db, random=random, _generate=generated, _lexicon_recipe=recipe,
             _recipe_schedule=schedule, _coerce_bool=self.api._coerce_bool,
             _canonical_provider=lambda value: value,
@@ -210,7 +209,7 @@ class KemonomimiPromptTests(unittest.TestCase):
             with self.subTest(cache=cache):
                 api._generate_auto_loop(request="fox ears", cache_result=cache, **options)
                 self.assertEqual(recipe.call_args.kwargs["source"], "fox ears")
-                self.assertIn("OPTIONAL LOCAL RECIPE", generated.call_args.args[-1])
+                self.assertIn("LOCAL RECIPE", generated.call_args.args[-1])
 
     def test_inline_generation_passes_the_fixed_prompt_to_the_recipe(self):
         api, options, generated, recipe, _schedule = self.caller_api()
@@ -218,11 +217,10 @@ class KemonomimiPromptTests(unittest.TestCase):
         for key in ("provider", "endpoint", "model", "api_key", "temperature", "timeout", "max_tokens", "send_temperature"):
             options.pop(key)
         api._inline_generate(
-            request="午后阅读", source_tags="fox ears, white hair",
-            save_score=0, cache_result=False, **options,
+            request="午后阅读", source_tags="fox ears, white hair", cache_result=False, **options,
         )
         self.assertIn("fox ears, white hair", recipe.call_args.kwargs["source"])
-        self.assertIn("OPTIONAL LOCAL RECIPE", generated.call_args.args[-1])
+        self.assertIn("LOCAL RECIPE", generated.call_args.args[-1])
 
     def test_batch_generation_keeps_random_lexicon_recipe_disabled(self):
         api, options, generated, recipe, schedule = self.caller_api()

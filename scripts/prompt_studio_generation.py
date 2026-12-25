@@ -14,17 +14,15 @@ def run_llm_generation(
     source, provider, endpoint, model, api_key, initial_system, build_retry_system,
     finalize_result, runtime_connection, request_temperature, timeout, max_tokens,
     send_temperature, cancel_event=None, preserve_inference_settings=False,
-    gate_context=None, retry_limit=0, similarity_limit=0.82,
     retry_empty_result=False, credentials=None, call_llm=None,
     build_user_message=None, coerce_bool=None, fallback_request_kwargs=None,
-    worst_content_similarity=None, max_response_retries=2, candidate_quality=None,
+    max_response_retries=2, candidate_quality=None,
     protected_tokens=None,
 ):
     """Run one provider request with response and quality retries.
 
-    Duplicate and similarity decisions belong to the LLM prompt contract. This
-    kernel keeps the legacy gate arguments for callers that still pass them,
-    but never performs post-generation similarity filtering or retrying.
+    Content overlap decisions belong to the LLM prompt contract. The kernel
+    validates response structure, quality constraints and technical tokens.
     """
     resolved_key = credentials.resolve(api_key, provider, endpoint)
     result = ""
@@ -85,10 +83,10 @@ def run_llm_generation(
                     structured = None
                 if isinstance(structured, dict) and isinstance(structured.get("base_prompt"), str):
                     finalized_prompt = structured["base_prompt"]
-            required_tokens = extract_technical_tokens(raw_candidate)
-            for token in protected_tokens or []:
-                if not missing_technical_tokens([token], raw_candidate):
-                    required_tokens.append(token)
+            required_tokens = [
+                *extract_technical_tokens(raw_candidate),
+                *(str(token) for token in (protected_tokens or [])),
+            ]
             if missing_technical_tokens(required_tokens, finalized_prompt):
                 raise CandidateQualityError("Prompt finalization changed or removed a technical token.")
         except CandidateQualityError:

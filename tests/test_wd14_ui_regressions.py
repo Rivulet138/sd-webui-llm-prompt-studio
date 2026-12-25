@@ -26,7 +26,7 @@ class WD14SourceTests(unittest.TestCase):
             },
         )
 
-    def test_distinct_images_preserve_records_and_same_image_updates(self):
+    def test_cache_does_not_track_source_identity_for_same_image_updates(self):
         first = self.api._wd14_interrogate(Image.new("RGB", (2, 2), "red"), "model.onnx", 0.35)[2]
         second = self.api._wd14_interrogate(Image.new("RGB", (2, 2), "blue"), "model.onnx", 0.35)[2]
         self.api._wd14_save_single("first", first, "Anima")
@@ -34,7 +34,7 @@ class WD14SourceTests(unittest.TestCase):
         self.assertEqual(len(self.db.list_prompts(limit=None)), 2)
         self.api._wd14_save_single("edited first", first, "Anima")
         rows = self.db.list_prompts(limit=None)
-        self.assertEqual({row["prompt"] for row in rows}, {"edited first", "second"})
+        self.assertEqual({row["prompt"] for row in rows}, {"first", "edited first", "second"})
         self.assertEqual({row["tags"] for row in rows}, {"red_hair"})
 
     def test_missing_source_uses_content_deduplication(self):
@@ -42,12 +42,12 @@ class WD14SourceTests(unittest.TestCase):
             self.api._wd14_save_single(prompt, {}, "Anima")
         self.assertEqual(len(self.db.list_prompts(limit=None)), 2)
 
-    def test_model_and_threshold_distinguish_image_sources(self):
+    def test_identical_prompt_is_content_deduplicated_without_source_metadata(self):
         image = Image.new("RGB", (2, 2), "red")
         for model, threshold in (("a.onnx", 0.35), ("b.onnx", 0.35), ("a.onnx", 0.5)):
             record = self.api._wd14_interrogate(image, model, threshold)[2]
             self.api._wd14_save_single("same tags", record, "Anima")
-        self.assertEqual(len(self.db.list_prompts(limit=None)), 3)
+        self.assertEqual(len(self.db.list_prompts(limit=None)), 1)
 
     def test_failed_inference_clears_source_state(self):
         tags, status, record = self.api._wd14_interrogate(None, "model.onnx", 0.35)

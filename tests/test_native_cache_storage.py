@@ -239,47 +239,16 @@ class NativeCacheStorageTests(unittest.TestCase):
         self.assertEqual(self.db.get_native_cache_cursor("txt2img", "processed_cache"), 4)
 
 
-class EditPromptScoreTests(unittest.TestCase):
-    def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.db = StudioDB(Path(temporary.name) / "scores.db")
-
-    def scored_prompt(self, source="llm"):
-        ident = self.db.save_prompt("one cat", negative="blurry", output_mode="Danbooru Tags",
-                                    base_model="model", tags="cat", score=9, score_source=source,
-                                    score_reason="original reason", score_model="judge")
-        return self.db.get_prompt(ident)
-
-    def test_changed_content_invalidates_llm_scoring(self):
-        for field in ("prompt", "negative_prompt", "tags", "output_mode", "base_model"):
-            with self.subTest(field=field):
-                original = self.scored_prompt()
-                self.assertEqual(self.db.edit_prompts([original], field, "append", "", " changed"), 1)
-                record = self.db.get_prompt(original["id"])
-                self.assertEqual(record[field], original[field] + " changed")
-                self.assertEqual((record["score"], record["score_source"], record["score_reason"],
-                                  record["score_model"]), (0, "unrated", "", ""))
-                self.assertEqual(record["content_hash"], self.db._record_hash(record))
-
-    def test_noop_preserves_llm_scoring(self):
-        original = self.scored_prompt()
-        self.assertEqual(self.db.edit_prompts([original], "prompt", "replace", "absent", "new"), 0)
-        self.assertEqual(self.db.get_prompt(original["id"]), original)
-
-    def test_manual_scoring_is_preserved(self):
-        original = self.scored_prompt(source="manual")
-        self.assertEqual(self.db.edit_prompts([original], "prompt", "append", "", " changed"), 1)
-        record = self.db.get_prompt(original["id"])
-        for field in ("score", "score_source", "score_reason", "score_model"):
-            self.assertEqual(record[field], original[field])
-
-    def test_stale_snapshot_rolls_back_content_and_score_changes(self):
-        first, second = self.scored_prompt(), self.scored_prompt()
-        self.db.edit_prompts([second], "prompt", "append", "", " changed elsewhere")
-        with self.assertRaises(ValueError):
-            self.db.edit_prompts([first, second], "prompt", "append", "", " changed")
-        self.assertEqual(self.db.get_prompt(first["id"]), first)
+class PromptCacheSchemaTests(unittest.TestCase):
+    def test_prompt_records_have_only_current_cache_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = StudioDB(Path(directory) / "cache.db")
+            ident = db.save_prompt("one cat", output_mode="Danbooru Tags", base_model="model", tags="cat")
+            record = db.get_prompt(ident)
+            self.assertEqual(set(record), {
+                "id", "prompt", "output_mode", "base_model", "tags", "content_hash",
+                "created_at", "updated_at",
+            })
 
 
 if __name__ == "__main__":

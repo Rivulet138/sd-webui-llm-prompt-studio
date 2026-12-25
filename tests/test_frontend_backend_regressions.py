@@ -74,7 +74,7 @@ class LiveModelSelectionTests(unittest.TestCase):
         })
         self.assertEqual(result["fixed_prompt"], fixed)
         self.assertEqual(result["prompt"], fixed + ", reading, by_window")
-        self.assertEqual(result["delta"], "reading, by_window")
+        self.assertIsNone(result["delta"])
         self.assertEqual(result["final_prompt"], fixed + ", reading, by_window")
 
     def test_natural_inline_api_returns_complete_model_result_for_replacement(self):
@@ -100,7 +100,7 @@ class LiveModelSelectionTests(unittest.TestCase):
             "slot": "txt2img", "request": "show the character", "source_tags": fixed,
         })
         self.assertEqual(result["fixed_prompt"], fixed)
-        self.assertEqual(result["delta"], "")
+        self.assertIsNone(result["delta"])
         self.assertEqual(result["final_prompt"], fixed)
 
     def test_inline_api_does_not_lock_fixed_text_when_template_disables_preservation(self):
@@ -113,7 +113,7 @@ class LiveModelSelectionTests(unittest.TestCase):
             "template_enabled": True, "template": "custom:free",
         })
         self.assertEqual(result["fixed_prompt"], "")
-        self.assertEqual(result["delta"], "a red-haired girl reading")
+        self.assertIsNone(result["delta"])
         self.assertEqual(result["prompt"], "a red-haired girl reading")
         self.assertEqual(result["final_prompt"], "a red-haired girl reading")
 

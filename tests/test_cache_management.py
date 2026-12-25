@@ -221,11 +221,8 @@ class CacheInferenceTests(unittest.TestCase):
             build_operation_instruction=lambda *args: "Keep source", _static_prompt_reference=lambda x: [],
             build_system_prompt=lambda *args, **kwargs: "system", build_user_message=build_user_message,
             CREDENTIALS=SimpleNamespace(resolve=Mock(return_value="fake-test-key"), save=Mock(return_value=False), has_matching=Mock(return_value=False)), call_llm=self.llm,
-            _MAX_DIVERSITY_RETRIES=1, _MAX_RESPONSE_RETRIES=1,
-            _MAX_CONTENT_SIMILARITY=0.55,
-            _diversity_settings=lambda: {"retry_limit": 0, "similarity_threshold": 0.55,
-                                         "batch_temperature_floor": False},
-            _worst_content_similarity=lambda *args, **kwargs: 0.0,
+            _MAX_RESPONSE_RETRIES=1,
+                        _diversity_settings=lambda: {},
             _remember_diverse_output=lambda *args, **kwargs: True,
             _fallback_request_kwargs=lambda connection: {}, _finalize_generated_prompt=lambda r, *args, **kwargs: r)
 
@@ -494,22 +491,22 @@ class CachePagingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             db = StudioDB(Path(folder) / "cache.db")
             for ident in range(105):
-                db.save_prompt(f"cat {ident}", output_mode="Tags", base_model="test", score=5)
-            db.save_prompt("dog", output_mode="Tags", base_model="test", score=1)
-            self.assertEqual(db.count_prompts("cat", 4, "Tags", "test"), 105)
+                db.save_prompt(f"cat {ident}", output_mode="Tags", base_model="test")
+            db.save_prompt("dog", output_mode="Tags", base_model="test")
+            self.assertEqual(db.count_prompts("cat", "Tags", "test"), 105)
             api = ui_functions("_cache_records", "_cache_page_update", DB=db, gr=GR,
                 CACHE_PAGE_SIZE=50, _canonical_preset=lambda value: value,
                 _canonical_base_model=lambda value: value, _as_rows=lambda rows: rows,
                 _cache_choices=lambda rows: [row["id"] for row in rows])
             list_records = Mock(wraps=db.list_prompts)
             db.list_prompts = list_records
-            result = api._cache_page_update("cat", 4, "Tags", "test", 2)
+            result = api._cache_page_update("cat", "Tags", "test", 2)
             self.assertEqual(len(result[0]["value"]), 50)
             self.assertEqual(result[0]["value"][0]["visible_position"], 51)
             self.assertIn("105", result[2])
             self.assertEqual(list_records.call_args.kwargs["limit"], 50)
             self.assertEqual(list_records.call_args.kwargs["offset"], 50)
-            last = api._cache_page_update("cat", 4, "Tags", "test", 999)
+            last = api._cache_page_update("cat", "Tags", "test", 999)
             self.assertEqual(last[-1], 3)
             self.assertEqual(len(last[0]["value"]), 5)
 
@@ -572,15 +569,13 @@ class UIEventContractTests(unittest.TestCase):
         record = {
             "id": 7, "visible_position": 3, "output_mode": "Plain Prompt",
             "base_model": "SDXL", "prompt": "one character in a garden",
-            "negative_prompt": "hidden negative", "score": 9,
-            "source_kind": "hidden source",
+            "tags": "hidden tag",
         }
         expected_row = [3, 7, "Plain Prompt", "SDXL", "one character in a garden"]
         self.assertEqual(api._as_rows([record]), [expected_row])
         self.assertEqual(api._processed_result_rows([record]), [expected_row])
         names = {node.id for node in ast.walk(self.tree) if isinstance(node, ast.Name)}
         self.assertNotIn("record_negative_prompt", names)
-        self.assertNotIn("record_source_kind", names)
 
     def test_cache_library_repeat_report_is_removed(self):
         function_names = {node.name for node in self.tree.body if isinstance(node, ast.FunctionDef)}
@@ -620,7 +615,7 @@ class UIEventContractTests(unittest.TestCase):
             },
             _filtered_cache_updates=refresh, _safe_error=str,
         )
-        database.sync_external_prompts.return_value = {"inserted": 1, "updated": 0, "unchanged": 0}
+        database.save_prompts_batch.return_value = {"inserted": 1, "duplicates": 0}
 
         status, table, choices = api._import_plugin_prompts({"records": []})
 
@@ -628,7 +623,7 @@ class UIEventContractTests(unittest.TestCase):
         self.assertEqual(table, {})
         self.assertEqual(choices, {})
         refresh.assert_not_called()
-        database.sync_external_prompts.assert_called_once()
+        database.save_prompts_batch.assert_called_once()
 
     def test_png_import_event_has_one_cache_refresh_after_import(self):
         event = self.event("png_batch_payload", "input")
@@ -652,7 +647,7 @@ class UIEventContractTests(unittest.TestCase):
                            CACHE_EDIT_OPERATIONS={"追加": "append", "查找替换": "replace"})
         self.assertEqual(len(api._load_selected_record([])), 5)
         self.assertEqual(len(api._load_selected_record(["7"])), 5)
-        self.assertEqual(len(api._apply_cache_edit("追加", "", ", x", "", 0, "全部", "全部")), 3)
+        self.assertEqual(len(api._apply_cache_edit("追加", "", ", x", "", "全部", "全部")), 3)
         for owner, expected in (("delete_selected", 3), ("edit_apply", 3), ("delete_positions", 3)):
             event = self.event(owner)
             self.assertEqual(len(next(kw.value for kw in event.keywords if kw.arg == "outputs").elts), expected)

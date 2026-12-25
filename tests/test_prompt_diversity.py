@@ -27,20 +27,21 @@ from prompt_studio_generation import run_llm_generation
 
 DIVERSITY_CONSTANTS = (
     "_DIVERSITY_SETTINGS_KEY", "_DIVERSITY_SETTINGS_DEFAULTS",
-    "_MIN_INDEPENDENT_BATCH_TEMPERATURE", "_MAX_RESPONSE_RETRIES",
+    "_MAX_RESPONSE_RETRIES",
     "_RECIPE_DIMENSION_RULES", "_RECIPE_EXCLUDED_CATEGORY_HINTS",
     "_RECIPE_LABELS", "_RECIPE_USED_TERMS", "_RECIPE_USED_TERMS_LOCK",
     "_RECIPE_USED_TERMS_LIMIT", "_STATIC_REFERENCE_BLOCKLIST",
     "_KEMONOMIMI_MARKERS", "_KEMONOMIMI_REFERENCE_CATEGORY_HINTS",
-    "_KEMONOMIMI_REFERENCE_EXCLUDED_HINTS", "_SOURCE_DUPLICATION_WINDOW",
+    "_KEMONOMIMI_REFERENCE_EXCLUDED_HINTS",
 )
 
 DIVERSITY_FUNCTIONS = (
     "_is_kemonimimi_request", "_kemonimimi_reference_categories",
     "_coerce_bool", "_diversity_int", "_diversity_settings",
     "_sample_lexicon_terms", "_lexicon_recipe", "_weighted_category",
-    "_recipe_schedule", "_source_duplication", "_recipe_directive_block",
-    "_static_prompt_reference",
+    "_recipe_schedule", "_recipe_directive_block",
+    "_static_prompt_reference", "_build_inspiration_sources", "_parse_batch_sources",
+    "_normalize_generation_count",
 )
 
 FIXED_SOURCE = "FIXED PROMPT: young girl"
@@ -104,13 +105,11 @@ class DiversityLayerTests(unittest.TestCase):
     def enable_recipe(self):
         self.db.set_setting(self.api._DIVERSITY_SETTINGS_KEY, {"recipe_enabled": True})
 
-    # Duplicate filtering is intentionally absent. Every request reaches the LLM.
-    def test_sources_are_kept_without_duplicate_metadata(self):
+    def test_identical_user_sources_are_kept_in_order(self):
         same = "固定主体：young girl。创作一条完整的单图 Prompt"
-        sources = [same, same, same, "a cat sleeping on a warm roof at noon"]
-        kept, stats = self.api._source_duplication(list(sources))
-        self.assertEqual(kept, sources)
-        self.assertEqual(stats, {})
+        sources, stats = self.api._build_inspiration_sources("\n".join([same, same, "a cat sleeping"]), 3)
+        self.assertEqual(sources, [same, same, "a cat sleeping"])
+        self.assertEqual(stats["duplicates"], 0)
 
     # -- lexicon recipe -------------------------------------------------
     def test_recipe_uses_visual_dimensions_only_and_never_repeats(self):
@@ -147,7 +146,7 @@ class DiversityLayerTests(unittest.TestCase):
 
     def test_recipe_block_states_fixed_content_wins(self):
         block = self.api._recipe_directive_block([("action", "动作/基础动作", "crouching")])
-        self.assertIn("OPTIONAL LOCAL RECIPE", block)
+        self.assertIn("LOCAL RECIPE", block)
         self.assertIn("action or pose: crouching", block)
         self.assertIn("drop that item", block)
         self.assertEqual(self.api._recipe_directive_block([]), "")
@@ -167,6 +166,9 @@ class DiversityLayerTests(unittest.TestCase):
         self.enable_recipe()
         picks = self.api._lexicon_recipe(set(), dimensions=("action", "setting"))
         self.assertEqual([dimension for dimension, _name, _term in picks], ["action", "setting"])
+        block = self.api._recipe_directive_block(picks)
+        self.assertIn("Treat listed hints as the primary source of allowed variation", block)
+        self.assertIn("Use the recipe dimensions before inventing other variation dimensions", block)
 
     def test_count_tags_never_enter_the_optional_vocabulary(self):
         self.make_lexicon()
@@ -179,13 +181,12 @@ class DiversityLayerTests(unittest.TestCase):
     # -- settings -------------------------------------------------------
     def test_settings_are_clamped_and_tolerate_bad_values(self):
         self.db.set_setting(self.api._DIVERSITY_SETTINGS_KEY, {
-            "retry_limit": "many", "similarity_threshold": 9, "recipe_dimensions": 99,
-            "recipe_enabled": "no", "memory_per_source": -4,
+            "recipe_dimensions": 99,
+            "recipe_enabled": "no",
         })
         settings = self.api._diversity_settings()
         self.assertLessEqual(settings["recipe_dimensions"], 6)
         self.assertFalse(settings["recipe_enabled"])
-        self.assertFalse(settings["batch_temperature_floor"])
 
 
 GENERATE_FUNCTIONS = DIVERSITY_FUNCTIONS + ("_run_llm_generation", "_generate",)
@@ -248,7 +249,7 @@ class GenerateGateTests(unittest.TestCase):
             provider="OpenAI Compatible", endpoint="http://127.0.0.1:1234/v1", model="fake-model",
             api_key="fake-key", temperature=1.1, timeout=30, max_tokens=1024, send_temperature=True,
             remove_bad=True, remove_terms="", shuffle=False, spaces=False, max_tags=0,
-            structured_mode="Plain Prompt", region_count=1, save_score=0, cache_result=False,
+            structured_mode="Plain Prompt", region_count=1, cache_result=False,
             batch_directive=directive, batch_history=history or [],
             connection_settings=CONNECTION, preserve_inference_settings=preserve,
         )
@@ -269,19 +270,6 @@ class GenerateGateTests(unittest.TestCase):
         self.assertEqual(status, "生成完成")
         self.assertEqual(self.db.get_setting("prompt_diversity_memory_v1", {}), {})
 
-    def test_temperature_floor_respects_preservation_setting(self):
-        api = self.build([STREET_C])
-        self.generate(api, history=[KITCHEN_A], preserve=True)
-        self.assertAlmostEqual(self.calls[0].temperature, 1.1)
-        self.db.set_setting(api._DIVERSITY_SETTINGS_KEY, {"batch_temperature_floor": True})
-        self.calls.clear()
-        api = self.build([STREET_C])
-        self.generate(api, history=[KITCHEN_A], preserve=True)
-        self.assertAlmostEqual(self.calls[0].temperature, api._MIN_INDEPENDENT_BATCH_TEMPERATURE)
-        self.calls.clear()
-        api = self.build([STREET_C])
-        self.generate(api, history=[KITCHEN_A], preserve=False)
-        self.assertAlmostEqual(self.calls[0].temperature, api._MIN_INDEPENDENT_BATCH_TEMPERATURE)
 
 
 if __name__ == "__main__":

@@ -38,9 +38,7 @@ from prompt_studio_core import (
     build_system_prompt, build_user_message, build_operation_instruction, call_llm, get_provider_profile, is_sfw_output,
     LLMRequestError, discover_provider_models,
     discover_ranbooru_cache, load_ranbooru_cache, process_tags, canonicalize_booru_tags,  # noqa: F401 - dynamically resolved for optional tag canonicalization
-    regional_format, validate_endpoint, normalize_sampling, remove_prompt_overlap,
-    prompt_constraint_conflicts,  # noqa: F401 - dynamically resolved for optional constraint checks
-    prompt_constraint_violations,  # noqa: F401 - dynamically resolved for optional constraint checks
+    regional_format, validate_endpoint, normalize_sampling,
 )
 
 
@@ -138,16 +136,8 @@ KEMONOMIMI_TEMPLATE = """围绕原始 Prompt 生成一条可直接用于扩散�
 只写一个完整画面：避免额外角色、无依据漂浮物、复杂世界观、叙事设定、分镜、拼图、多面板、道具堆砌和互不相关的元素。
 优先级：固定 Prompt、用户要求与安全限制优先，新增内容不得覆盖或改变它们。
 只写单图：遵守当前输出预设的字数与格式；不新增风格、媒介、画质或艺术家词。"""
-INLINE_DELTA_DIRECTIVE = """INLINE PROMPT CONTRACT:
-Never echo the source Prompt twice.
-When FIXED PROMPT is non-empty it is immutable source text: return ONLY one concise English expansion to append after it, never a rewritten or repeated source prompt. Do not repeat its meaning using a paraphrase, especially fixed character appearance or clothing.
-Do not alter, translate, duplicate or include any technical token (for example <lora:...>) or trigger word from the fixed prompt; those are excluded from semantic variation.
-Vary only aspects explicitly open to variation in the user's request, without contradicting the fixed text. Do not add unrelated subjects, props, settings, weather or lighting merely for variety.
-When adding a key object or scene detail, state its useful placement and contact or support relation to the subject or setting. Check that additions do not conflict with the fixed prompt, action, scene geometry, scale, perspective or intentional visibility; omit optional details that would create an incoherent image.
-When FIXED PROMPT is empty, return one complete, directly usable English image prompt that follows the user's request.
-Either way: prompt text only — no title, explanation, analysis, alternatives or meta commentary."""
-INLINE_FIXED_PROMPT_DIRECTIVE = """FIXED PROMPT DECISION CONTRACT:
-Read FIXED PROMPT and INLINE VARIATION REQUEST together. The fixed prompt is source context supplied by the user. For natural-language details, decide in this single generation which details to retain, merge, rewrite or remove when they are duplicated, redundant or contradicted by the request. Do not mechanically copy the fixed prompt and do not mechanically append the request.
+INLINE_PROMPT_DECISION_DIRECTIVE = """FIXED PROMPT DECISION CONTRACT:
+Read FIXED PROMPT and INLINE VARIATION REQUEST together. The fixed prompt is source context supplied by the user. For prompt content, decide in this single generation which details or tags to retain, merge, rewrite or remove when they are duplicated, redundant or contradicted by the request. Do not mechanically copy the fixed prompt and do not mechanically append the request.
 Preserve technical tokens and explicitly protected trigger words exactly, including loader syntax such as <lora:...>. They may be kept in their original position or moved only when needed for a coherent final prompt, but never delete, translate or invent them.
 Return one complete, directly usable English image prompt. The returned prompt is the final result and must already include the fixed details that the model decided to retain. Do not return a delta, a diff, JSON, labels, explanation, alternatives or meta commentary.
 Keep only details supported by the fixed prompt or the variation request. Resolve natural-language repetition by editing the final prompt itself, not by describing the edit."""
@@ -155,7 +145,7 @@ _COMPLETE_PROMPT_CONTRACT = (
     "Return one independently usable prompt for one image, not a checklist, storyboard or collage."
 )
 _RUNTIME_PROMPTS = {
-    "inline": INLINE_DELTA_DIRECTIVE,
+    "inline": INLINE_PROMPT_DECISION_DIRECTIVE,
     "batch": (
         _COMPLETE_PROMPT_CONTRACT + " "
         "Optional variation lenses: {lenses}. Use only when compatible with fixed facts, actions and setting and allowed by the request; otherwise omit. "
@@ -168,15 +158,15 @@ _RUNTIME_PROMPTS = {
         "Use static vocabulary only as a reference. Independent request id: {nonce}."
     ),
     "recipe": (
-        "OPTIONAL LOCAL RECIPE for this single item (sampled in code from the indexed local "
-        "lexicon). Use a listed hint only when it naturally supports this one image; keep the subject, "
+        "LOCAL RECIPE for this single item (sampled in code from the indexed local "
+        "lexicon). Treat listed hints as the primary source of allowed variation. Keep the subject, "
         "identity, clothing, LoRA and explicit user constraints exactly as supplied. If a listed "
         "item is unrelated, adds clutter, or contradicts the fixed source or an explicit requirement, "
         "drop that item without replacement instead of changing the fixed content:\n{items}\n"
-        "Use only as much detail as the image request needs, and never pad to a word count or introduce art-style, "
-        "medium, quality or artist words (for example masterpiece, best quality, 8k, artstation, "
-        "octane, or any artist or studio name): they compete with the "
-        "checkpoint instead of describing the picture."
+        "Use the recipe dimensions before inventing other variation dimensions. Use only as much detail "
+        "as the image request needs, and never pad to a word count or introduce art-style, medium, "
+        "quality or artist words (for example masterpiece, best quality, 8k, artstation, octane, or "
+        "any artist or studio name): they compete with the checkpoint instead of describing the picture."
     ),
     "batch.process": (
         "Preserve the core subject identity and all explicit user constraints. Vary only the dimensions named by the batch directive "
@@ -368,7 +358,6 @@ WORKFLOW_DEFAULTS = {
     "shuffle": False,
     "spaces": False,
     "max_tags": 0,
-    "save_score": 0,
     "cache_result": True,
     "batch_skip_existing": False,
     "batch_skip_failed": True,
@@ -406,14 +395,12 @@ _VARIATION_DIMENSIONS = (
     "daily-life activity and visible context",
     "silhouette and movement direction",
 )
-_MIN_INDEPENDENT_BATCH_TEMPERATURE = 1.25
 _MAX_RESPONSE_RETRIES = 1
 _DIVERSITY_SETTINGS_KEY = "prompt_diversity_v1"
 _SYSTEM_PROMPT_PROFILES_SETTING = "prompt_system_profiles_v1"
 _DIVERSITY_SETTINGS_DEFAULTS = {
     "recipe_enabled": False,
     "recipe_dimensions": 3,
-    "batch_temperature_floor": False,
 }
 _INSPIRATION_TOPIC_POOL = (
     "日常生活", "校园时光", "节庆活动", "奇幻冒险", "科幻探索", "自然观察",
@@ -475,7 +462,12 @@ def _independent_batch_directive(
     recipe: Iterable[tuple[str, str, str]] | None = None,
 ) -> str:
     """Create a compact directive from request-local variation lenses and recipe hints."""
-    lenses = _choose_variation_lenses(used_lenses, count=2)
+    recipe_items = [item for item in (recipe or ()) if item and str(item[0]).strip()]
+    if recipe_items:
+        labels = [_RECIPE_LABELS.get(item[0], item[0]) for item in recipe_items]
+        lenses = tuple(dict.fromkeys(labels))
+    else:
+        lenses = _choose_variation_lenses(used_lenses, count=2)
     nonce = uuid.uuid4().hex[:12]
     return prompt_rule("batch", _RUNTIME_PROMPTS["batch"], lenses=", ".join(lenses), nonce=nonce) + _recipe_directive_block(recipe)
 
@@ -485,7 +477,12 @@ def _independent_creative_directive(
     recipe: Iterable[tuple[str, str, str]] | None = None,
 ) -> str:
     """Create the compact inline variation and conditional-completeness contract."""
-    lenses = _choose_variation_lenses(used_lenses, count=2)
+    recipe_items = [item for item in (recipe or ()) if item and str(item[0]).strip()]
+    if recipe_items:
+        labels = [_RECIPE_LABELS.get(item[0], item[0]) for item in recipe_items]
+        lenses = tuple(dict.fromkeys(labels))
+    else:
+        lenses = _choose_variation_lenses(used_lenses, count=2)
     nonce = uuid.uuid4().hex[:12]
     return prompt_rule("inline_batch", _RUNTIME_PROMPTS["inline_batch"], lenses=", ".join(lenses), nonce=nonce) + _recipe_directive_block(recipe)
 
@@ -511,18 +508,16 @@ def _diversity_settings() -> dict[str, Any]:
     return {
         "recipe_enabled": _coerce_bool(merged.get("recipe_enabled"), False),
         "recipe_dimensions": _diversity_int(merged.get("recipe_dimensions"), 3, 1, 6),
-        "batch_temperature_floor": _coerce_bool(merged.get("batch_temperature_floor"), False),
     }
 
 
 # Control order of the prompt page (kept in one place so save/reset stay aligned).
-_DIVERSITY_CONTROL_KEYS = ("recipe_enabled", "recipe_dimensions", "batch_temperature_floor")
-def _save_diversity_settings(recipe_enabled, recipe_dimensions, batch_temperature_floor) -> str:
+_DIVERSITY_CONTROL_KEYS = ("recipe_enabled", "recipe_dimensions")
+def _save_diversity_settings(recipe_enabled, recipe_dimensions) -> str:
     """Persist the prompt-page controls; every value is clamped again on read."""
     payload = {
         "recipe_enabled": _coerce_bool(recipe_enabled, False),
         "recipe_dimensions": _diversity_int(recipe_dimensions, 3, 1, 6),
-        "batch_temperature_floor": _coerce_bool(batch_temperature_floor, False),
     }
     try:
         DB.set_setting(_DIVERSITY_SETTINGS_KEY, payload)
@@ -533,8 +528,6 @@ def _save_diversity_settings(recipe_enabled, recipe_dimensions, batch_temperatur
         ("配方开" if payload["recipe_enabled"] else "配方关")
         + f"，维度 {payload['recipe_dimensions']}"
     )
-    if payload["batch_temperature_floor"]:
-        summary += "，温度下限开"
     return f"已保存：{summary}。下一次生成生效。"
 
 
@@ -1030,7 +1023,6 @@ def _server_queue_prepare_prompt(job, config, history, lenses, cancel_event):
     max_tokens = _bounded_setting(config.get("max_tokens", 8096), 8096, 0, 262144, int)
     max_tags = _bounded_setting(config.get("max_tags", 0) or 0, 0, 0, 100000, int)
     region_count = _bounded_setting(config.get("region_count", 1) or 1, 1, 1, 128, int)
-    save_score = _bounded_setting(config.get("save_score", 0) or 0, 0, 0, 1, float)
     retry_count = _bounded_setting(config.get("retry_count", 2), 2, 0, 5, int)
     thinking_budget = _bounded_setting(config.get("thinking_budget", 0) or 0, 0, 0, 262144, int)
     try:
@@ -1064,8 +1056,7 @@ def _server_queue_prepare_prompt(job, config, history, lenses, cancel_event):
         _coerce_bool(config.get("remove_bad"), True), config.get("remove_terms", ""), _coerce_bool(config.get("shuffle"), False),
         _coerce_bool(config.get("spaces"), False), max_tags,
         config.get("structured_mode", "Plain Prompt"), region_count,
-        save_score, False,
-        "server_queue", f"server_queue:{job['batch_id']}:{job['position']}", True, cancel_event,
+        False, cancel_event,
         _independent_batch_directive(job["position"], lenses), batch_history=history,
         connection_settings=connection_snapshot,
         preserve_inference_settings=True,
@@ -1149,7 +1140,7 @@ def _server_queue_worker() -> None:
                 if cancel_event.is_set() or not _server_queue_job_active(job):
                     DB.update_server_queue_job(job["id"], "cancelled", error="服务端队列已取消", expected_claim_token=job.get("claim_token"))
                     continue
-                DB.save_prompt(generated, "", config.get("preset", "Danbooru Tags"), config.get("base_model", ""), 0, job["request"], score_source="unrated", source_kind="server_queue", source_ref=f"server_queue:{job['id']}", dedupe=True)
+                DB.save_prompt(generated, config.get("preset", "Danbooru Tags"), config.get("base_model", ""), job["request"], dedupe=True)
             _server_render_prompt(
                 generated, job.get("target", "none"), job["id"], config, cancel_event,
             )
@@ -1222,7 +1213,7 @@ def _enqueue_server_queue(payload: dict[str, Any], cancel_event=None) -> dict[st
         "fallback_model": connection.get("fallback_model", ""),
         "provider": connection["provider"], "endpoint": connection["endpoint"], "model": connection["model"],
         "system_override": workflow["system_override"], "nsfw_injection": workflow["nsfw_injection"], "user_instruction": workflow["user_instruction"],
-        **{key: workflow[key] for key in ("remove_bad", "remove_terms", "shuffle", "spaces", "max_tags", "structured_mode", "region_count", "save_score")},
+        **{key: workflow[key] for key in ("remove_bad", "remove_terms", "shuffle", "spaces", "max_tags", "structured_mode", "region_count")},
         "cache_result": True, "target": target, "direct_prompt": False, "generation_settings": {}, "source": "",
     }
     merged.update({
@@ -1310,36 +1301,35 @@ def _cache_choices(records: list[dict[str, Any]]) -> list[tuple[str, str]]:
     return choices
 
 
-def _cache_records(query: str = "", min_score: float = 0, output_mode: str = "全部", base_model: str = "全部",
+def _cache_records(query: str = "", output_mode: str = "全部", base_model: str = "全部",
                    limit: int | None = None, offset: int = 0) -> list[dict[str, Any]]:
     normalized_output_mode = _canonical_preset(output_mode)
     normalized_base_model = _canonical_base_model(base_model)
     return DB.list_prompts(
         str(query or ""), limit=limit, offset=offset,
-        min_score=float(min_score or 0),
         output_mode="" if normalized_output_mode == "全部" else normalized_output_mode,
         base_model="" if normalized_base_model == "全部" else normalized_base_model,
     )
 
 
-def _cache_page_update(query="", min_score=0, output_mode="全部", base_model="全部", page=1):
+def _cache_page_update(query="", output_mode="全部", base_model="全部", page=1):
     normalized_output_mode = _canonical_preset(output_mode)
     normalized_base_model = _canonical_base_model(base_model)
     total = DB.count_prompts(
-        str(query or ""), float(min_score or 0),
+        str(query or ""),
         "" if normalized_output_mode == "全部" else normalized_output_mode,
         "" if normalized_base_model == "全部" else normalized_base_model,
     )
     pages = max(1, (total + CACHE_PAGE_SIZE - 1) // CACHE_PAGE_SIZE)
     page = max(1, min(int(page or 1), pages))
-    visible = _cache_records(query, min_score, output_mode, base_model,
+    visible = _cache_records(query, output_mode, base_model,
                              limit=CACHE_PAGE_SIZE, offset=(page - 1) * CACHE_PAGE_SIZE)
     message = f"匹配 {total} 条 · 第 {page}/{pages} 页 · 每页 {CACHE_PAGE_SIZE} 条。点击行编辑全文。"
     return gr.update(value=_as_rows(visible)), gr.update(choices=_cache_choices(visible), value=[]), message, page
 
 
-def _filtered_cache_updates(query: str = "", min_score: float = 0, output_mode: str = "全部", base_model: str = "全部", selected=None):
-    records = _cache_records(query, min_score, output_mode, base_model, limit=CACHE_PAGE_SIZE)
+def _filtered_cache_updates(query: str = "", output_mode: str = "全部", base_model: str = "全部", selected=None):
+    records = _cache_records(query, output_mode, base_model, limit=CACHE_PAGE_SIZE)
     available_ids = {str(record["id"]) for record in records}
     retained_selection = [value for value in _selected_values(selected) if value in available_ids]
     return (
@@ -1351,8 +1341,8 @@ def _filtered_cache_updates(query: str = "", min_score: float = 0, output_mode: 
 CACHE_EDIT_OPERATIONS = {"查找替换": "replace", "追加": "append", "前置": "prepend", "整体设为": "set"}
 
 
-def _apply_cache_edit(operation, find, value, query, min_score, output_mode, base_model):
-    records = _cache_records(query, min_score, output_mode, base_model)
+def _apply_cache_edit(operation, find, value, query, output_mode, base_model):
+    records = _cache_records(query, output_mode, base_model)
     find = str(find or "")
     if find:
         records = [record for record in records if find in str(record.get("prompt") or "")]
@@ -1364,13 +1354,13 @@ def _apply_cache_edit(operation, find, value, query, min_score, output_mode, bas
         count = DB.edit_prompts(records, "prompt", CACHE_EDIT_OPERATIONS[operation], find, value)
     except ValueError as error:
         return str(error), gr.update(), gr.update()
-    table, choices = _filtered_cache_updates(query, min_score, output_mode, base_model)
+    table, choices = _filtered_cache_updates(query, output_mode, base_model)
     return f"已批量修改 {count} 条记录。", table, choices
 
 
 def _clear_cache_filters():
     table, choices, status, _ = _cache_page_update()
-    return "", 0, "全部", "全部", table, choices, status
+    return "", "全部", "全部", table, choices, status
 
 
 def _safe_error(error: Exception) -> str:
@@ -1463,10 +1453,7 @@ def _workflow_settings() -> dict[str, Any]:
     integer_limits = {
         "region_count": (1, 8), "max_tags": (0, 200),
     }
-    float_limits = {
-        "save_score": (0, 10),
-        "wd_threshold": (0, 1),
-    }
+    float_limits = {"wd_threshold": (0, 1)}
     for key, (minimum, maximum) in integer_limits.items():
         try:
             values[key] = max(minimum, min(int(values[key]), maximum))
@@ -1918,14 +1905,14 @@ def _selected_values(selected_ids) -> list[str]:
     return [str(value).strip() for value in values if str(value).strip()]
 
 
-def _select_cache_row_from_view(page, query, min_score, output_mode, base_model, evt: gr.SelectData):
+def _select_cache_row_from_view(page, query, output_mode, base_model, evt: gr.SelectData):
     """Resolve a cache-row click without sending Dataframe state through Gradio."""
     try:
         page_number = max(1, int(page or 1))
     except (TypeError, ValueError, OverflowError):
         page_number = 1
     visible = _cache_records(
-        query, min_score, output_mode, base_model,
+        query, output_mode, base_model,
         limit=CACHE_PAGE_SIZE, offset=(page_number - 1) * CACHE_PAGE_SIZE,
     )
     index = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
@@ -1944,7 +1931,7 @@ def _load_selected_record(selected_ids):
     return _load_record(values[0])
 
 
-def _save_record(record_id, prompt, output_mode, base_model, query="", min_score=0, filter_output_mode="全部", filter_base_model="全部"):
+def _save_record(record_id, prompt, output_mode, base_model, query="", filter_output_mode="全部", filter_base_model="全部"):
     try:
         parsed_id = int(record_id) if str(record_id).strip() else None
     except ValueError:
@@ -1956,18 +1943,18 @@ def _save_record(record_id, prompt, output_mode, base_model, query="", min_score
         return "记录已被删除，请刷新列表", gr.update(), gr.update()
     metadata = metadata or {}
     saved_id = DB.save_prompt(
-        str(prompt).strip(), "", _canonical_preset(output_mode),
-        _canonical_base_model(base_model), 0, str(metadata.get("tags") or ""), parsed_id,
+        str(prompt).strip(), _canonical_preset(output_mode),
+        _canonical_base_model(base_model), str(metadata.get("tags") or ""), parsed_id,
     )
-    table, choices = _filtered_cache_updates(query, min_score, filter_output_mode, filter_base_model, [str(saved_id)])
+    table, choices = _filtered_cache_updates(query, filter_output_mode, filter_base_model, [str(saved_id)])
     return f"已保存缓存记录 #{saved_id}", table, choices
 
 
-def _save_record_as_new(prompt, output_mode, base_model, query="", min_score=0, filter_output_mode="全部", filter_base_model="全部"):
-    return _save_record("", prompt, output_mode, base_model, query, min_score, filter_output_mode, filter_base_model)
+def _save_record_as_new(prompt, output_mode, base_model, query="", filter_output_mode="全部", filter_base_model="全部"):
+    return _save_record("", prompt, output_mode, base_model, query, filter_output_mode, filter_base_model)
 
 
-def _delete_records(ids, query="", min_score=0, output_mode="全部", base_model="全部"):
+def _delete_records(ids, query="", output_mode="全部", base_model="全部"):
     if isinstance(ids, (list, tuple, set)):
         pieces = [str(piece).strip() for piece in ids if str(piece).strip()]
     else:
@@ -1976,14 +1963,14 @@ def _delete_records(ids, query="", min_score=0, output_mode="全部", base_model
         count = DB.delete_prompts([int(piece) for piece in pieces])
     except ValueError:
         return "选择中包含无效记录 ID", gr.update(), gr.update()
-    table, choices = _filtered_cache_updates(query, min_score, output_mode, base_model)
+    table, choices = _filtered_cache_updates(query, output_mode, base_model)
     return f"已删除 {count} 条并备份，可点击“撤销删除”恢复。", table, choices
 
 
-def _delete_positions(position_spec, query="", min_score=0, output_mode="全部", base_model="全部"):
+def _delete_positions(position_spec, query="", output_mode="全部", base_model="全部"):
     try:
         count = DB.delete_by_positions(position_spec)
-        table, choices = _filtered_cache_updates(query, min_score, output_mode, base_model)
+        table, choices = _filtered_cache_updates(query, output_mode, base_model)
         return (
             f"已删除 {count} 条记录，并创建自动备份；可使用撤销按钮恢复。",
             table, choices,
@@ -1992,10 +1979,10 @@ def _delete_positions(position_spec, query="", min_score=0, output_mode="全部"
         return f"序号范围格式错误：{error}", gr.update(), gr.update()
 
 
-def _undo_last_delete(query="", min_score=0, output_mode="全部", base_model="全部"):
+def _undo_last_delete(query="", output_mode="全部", base_model="全部"):
     count = DB.undo_last_delete()
     message = f"已恢复上次删除的 {count} 条记录" if count else "没有可撤销的删除操作"
-    table, choices = _filtered_cache_updates(query, min_score, output_mode, base_model)
+    table, choices = _filtered_cache_updates(query, output_mode, base_model)
     return message, table, choices
 
 
@@ -2020,7 +2007,7 @@ def _ranbooru_load(
 def _sync_ranbooru_link(
     database_path, content_mode, rating_filter, min_source_score, source_limit,
     tag_output_mode, tag_base_model, natural_output_mode, natural_base_model,
-    query="", min_score=0, filter_output_mode="全部", filter_base_model="全部",
+    query="", filter_output_mode="全部", filter_base_model="全部",
 ):
     try:
         _save_ranbooru_link_settings(
@@ -2031,16 +2018,9 @@ def _sync_ranbooru_link(
             database_path, content_mode, rating_filter, min_source_score, source_limit,
             tag_output_mode, tag_base_model, natural_output_mode, natural_base_model,
         )
-        stats = DB.sync_external_prompts(result["records"])
-        invalidated = DB.invalidate_external_prompts(
-            "ranbooru", result["invalid_source_refs"],
-            "Ranbooru 自然语言缓存已失效：源 Tag 已变化，需要重新转换；相关缓存已重置为未评分",
-        )
-        cache_view = _cache_page_update(query, min_score, filter_output_mode, filter_base_model)
-        message = (
-            f"导入完成 · 新增 {stats['inserted']} · 更新 {stats['updated']} · "
-            f"已有 {stats['unchanged']} · 评分失效 {invalidated}。新增和更新记录的评分已重置。"
-        )
+        stats = DB.save_prompts_batch(result["records"], dedupe=True)
+        cache_view = _cache_page_update(query, filter_output_mode, filter_base_model)
+        message = f"导入完成 · 新增 {stats['inserted']} · 已有 {stats['duplicates']}。"
         if result["stale_natural"]:
             message += f" 跳过失效自然语言缓存 {result['stale_natural']} 条。"
         return message, *cache_view
@@ -2082,12 +2062,6 @@ def _normalize_generation_count(value, default=8):
         return default
 
 
-
-def _source_duplication(sources: list[str]) -> tuple[list[str], dict[str, Any]]:
-    """Keep every requested source. Duplicate handling is an LLM concern."""
-    return [str(item or "").strip() for item in sources if str(item or "").strip()], {}
-
-
 def _build_inspiration_sources(
     source_text: str,
     generation_count: int = 8,
@@ -2111,8 +2085,7 @@ def _build_inspiration_sources(
                 + ("保留其中的身份、LoRA、权重、明确属性和安全限制；" if lock_known else "")
             )
             parsed = [prefix + "在此基础上完成本条创作要求：" + item for item in parsed]
-        parsed, dedupe_stats = _source_duplication(parsed)
-        return parsed[:200], {**stats, **dedupe_stats}
+        return parsed[:200], {**stats, "duplicates": 0}
     topics = [item.strip() for item in str(topic_pool or "").replace(",", "\n").splitlines() if item.strip()]
     character_focused = _is_kemonimimi_request(source_text, base_prompt, shared_request, topic_pool)
     topics = topics or list(_KEMONOMIMI_TOPIC_POOL if character_focused else _INSPIRATION_TOPIC_POOL)
@@ -2150,8 +2123,7 @@ def _build_inspiration_sources(
                 + source
             )
         sources.append(source)
-    sources, dedupe_stats = _source_duplication(sources)
-    return sources, {"ignored": 0, "duplicates": 0, "generated": len(sources), **dedupe_stats}
+    return sources, {"ignored": 0, "duplicates": 0, "generated": len(sources)}
 
 
 def _batch_issue_key(item: dict[str, Any]) -> str:
@@ -2185,7 +2157,7 @@ def _batch_generate(
     preset, system_override, base_model, safety, nsfw_injection, user_instruction,
     provider, endpoint, model, api_key, temperature, timeout, max_tokens, send_temperature,
     remove_bad, remove_terms, shuffle, spaces, max_tags, structured_mode, region_count,
-    query="", min_score=0, filter_output_mode="全部", filter_base_model="全部", existing_issues=None, task_id="",
+    query="", filter_output_mode="全部", filter_base_model="全部", existing_issues=None, task_id="",
     generation_count=8, topic_pool="", base_prompt="", lock_known=True, sample_static=False,
     shared_request="",
     sources_override=None,
@@ -2258,7 +2230,7 @@ def _batch_generate(
     def cache_updates():
         if continuous:
             return gr.update(), gr.update()
-        return _filtered_cache_updates(query, min_score, filter_output_mode, filter_base_model)
+        return _filtered_cache_updates(query, filter_output_mode, filter_base_model)
 
     def issue_summary():
         if not issues:
@@ -2287,7 +2259,7 @@ def _batch_generate(
         if not pending:
             return
         stats = result_db.save_prompts_batch(
-            pending, dedupe=False, trust_score_metadata=True, preserve_prompt_text=bool(fixed_prompt),
+            pending, dedupe=False, preserve_prompt_text=bool(fixed_prompt),
         )
         inserted += stats["inserted"]
         duplicates += stats["duplicates"]
@@ -2322,7 +2294,7 @@ def _batch_generate(
                     "reason": "批次开始前已有相同输入、输出预设和目标底模的缓存", "attempts": 0,
                 })
                 continue
-            generated, generated_delta, last_status = "", "", ""
+            generated, last_status = "", ""
             request_count += 1
             try:
                 recipe = []
@@ -2335,37 +2307,27 @@ def _batch_generate(
                     )
                 batch_directive = _independent_batch_directive(index, used_lenses, recipe=recipe)
                 generation_source = source
-                natural_fixed_prompt = _uses_llm_fixed_prompt_decision(preset, fixed_prompt)
                 if fixed_prompt:
-                    fixed_label = "FIXED PROMPT (SOURCE CONTEXT)" if natural_fixed_prompt else "FIXED PROMPT (IMMUTABLE)"
                     generation_source = (
-                        f"{fixed_label}:\n{fixed_prompt}\n\nINLINE VARIATION REQUEST:\n{source}"
+                        f"FIXED PROMPT (SOURCE CONTEXT):\n{fixed_prompt}\n\nINLINE VARIATION REQUEST:\n{source}"
                     )
-                    contract = INLINE_FIXED_PROMPT_DIRECTIVE if natural_fixed_prompt else INLINE_DELTA_DIRECTIVE
-                    batch_directive += "\n" + contract
+                    batch_directive += "\n" + INLINE_PROMPT_DECISION_DIRECTIVE
                 generated, _system, last_status = _generate(
                     generation_source, "", preset, system_override, base_model, safety, nsfw_injection, user_instruction,
                     provider, endpoint, model, api_key, temperature, timeout, max_tokens, send_temperature,
                     remove_bad, remove_terms, shuffle, spaces, max_tags,
                     "Plain Prompt" if fixed_prompt else structured_mode, region_count,
-                    0, False, "", "", False, _BATCH_CANCEL,
+                    False, _BATCH_CANCEL,
                     batch_directive + "\n" + (
                         f"这是同一批次中的独立任务第 {index}/{total_label} 条。"
                         "请根据原要求自由选择变化，不要把任何变化维度当作硬性模板。"
                         + ("已有主体/角色 Tag、LoRA、权重和明确属性是锁定内容；仅添加服务同一画面的必要细节，不必补齐道具、天气或空间层次。" if lock_known and str(base_prompt or "").strip() else "")
                     ),
                     preserve_inference_settings=True,
-                    inline_delta=bool(fixed_prompt) and not natural_fixed_prompt,
+                    inline_delta=False,
                 )
-                generated_delta = generated
-                if generated and fixed_prompt and not natural_fixed_prompt:
-                    generated_delta = remove_prompt_overlap(fixed_prompt, generated)
-                    separator = ", " if preset in {
-                        "Danbooru Tags", "Pony / Illustrious Tags", "NoobAI Tags", "Anima Tags", "Danbooru + Natural",
-                    } else "\n"
-                    generated = fixed_prompt + (separator + generated_delta if generated_delta else "")
-                    if structured_mode not in {"Plain Prompt", "普通提示词"}:
-                        generated = regional_format(generated, structured_mode, int(region_count or 1))
+                if generated and fixed_prompt and structured_mode not in {"Plain Prompt", "普通提示词"}:
+                    generated = regional_format(generated, structured_mode, int(region_count or 1))
             except Exception as error:
                 generated, last_status = "", f"生成失败：{_safe_error(error)}"
             if _BATCH_CANCEL.is_set():
@@ -2391,9 +2353,8 @@ def _batch_generate(
                 consecutive_failures = 0
                 set_result(index, generated, "生成成功")
                 pending.append({
-                    "prompt": generated, "output_mode": preset, "base_model": base_model, "score": 0,
-                    "score_source": "unrated", "score_reason": "批量生成未评分",
-                    "score_model": "", "tags": source,
+                    "prompt": generated, "output_mode": preset, "base_model": base_model,
+                    "tags": source,
                 })
             else:
                 failed += 1
@@ -2549,7 +2510,7 @@ def _studio_generate(
     preset, system_override, base_model, safety, nsfw_injection, user_instruction,
     provider, endpoint, model, api_key, temperature, timeout, max_tokens, send_temperature,
     remove_bad, remove_terms, shuffle, spaces, max_tags, structured_mode, region_count,
-    query="", min_score=0, filter_output_mode="全部", filter_base_model="全部", existing_issues=None, batch_task_id="",
+    query="", filter_output_mode="全部", filter_base_model="全部", existing_issues=None, batch_task_id="",
     generation_count=8, topic_pool="", base_prompt="", lock_known=True, sample_static=False,
     template_name="", template_enabled=False,
 ):
@@ -2565,7 +2526,7 @@ def _studio_generate(
             preset, system_override, base_model, safety, nsfw_injection, user_instruction,
             provider, endpoint, model, api_key, temperature, timeout, max_tokens, send_temperature,
             remove_bad, remove_terms, shuffle, spaces, max_tags, structured_mode, region_count,
-            query, min_score, filter_output_mode, filter_base_model, existing_issues, batch_task_id,
+            query, filter_output_mode, filter_base_model, existing_issues, batch_task_id,
             generation_count, topic_pool, base_prompt, lock_known, sample_static, shared_request=request,
             destination=destination, template_instruction=template_instruction,
         ), destination, generation_settings, task_id, continuous=_normalize_generation_count(generation_count) == 0,
@@ -2585,7 +2546,7 @@ def _retry_batch_issues(
     preset, system_override, base_model, safety, nsfw_injection, user_instruction,
     provider, endpoint, model, api_key, temperature, timeout, max_tokens, send_temperature,
     remove_bad, remove_terms, shuffle, spaces, max_tags, structured_mode, region_count,
-    query="", min_score=0, filter_output_mode="全部", filter_base_model="全部", task_id="",
+    query="", filter_output_mode="全部", filter_base_model="全部", task_id="",
 ):
     issues = [dict(item) for item in (issue_records or []) if isinstance(item, dict) and item.get("source")]
     requested = set(_selected_values(selected_sources))
@@ -2606,7 +2567,7 @@ def _retry_batch_issues(
         preset, system_override, base_model, safety, nsfw_injection, user_instruction,
         provider, endpoint, model, api_key, temperature, timeout, max_tokens, send_temperature,
         remove_bad, remove_terms, shuffle, spaces, max_tags, structured_mode, region_count,
-        query, min_score, filter_output_mode, filter_base_model, selected, task_id,
+        query, filter_output_mode, filter_base_model, selected, task_id,
         sources_override=[str(item["source"]) for item in selected],
         base_prompt=selected[0].get("base_prompt", ""),
         lock_known=selected[0].get("lock_known", True),
@@ -2860,51 +2821,11 @@ def _clear_llm_credential_input(provider, endpoint):
     return _clear_llm_credentials(provider, endpoint), ""
 
 
-_LORA_TOKEN_RE = re.compile(r"<lora:[^>]+>", re.IGNORECASE)
-# LoRA, LyCORIS and hypernetwork tags are loader instructions, not prompt text.
-# If the model drops one, the adapter silently stops loading - the picture then
-# looks like the base model and the user reads it as "my LoRA got worse".
-_TECHNICAL_TOKEN_RES = (
-    _LORA_TOKEN_RE,
-    re.compile(r"<lyco:[^>]+>", re.IGNORECASE),
-    re.compile(r"<hypernet:[^>]+>", re.IGNORECASE),
-)
 def _immutable_technical_tokens(prompt: str) -> list[str]:
-    """Keep loaders and explicitly declared triggers out of semantic conversion."""
+    """Extract loader and explicitly declared trigger tokens for integrity checks."""
     from prompt_studio_core import extract_technical_tokens
 
     return extract_technical_tokens(prompt)
-
-
-def _strip_immutable_technical_tokens(prompt: str, tokens: list[str] | None = None) -> str:
-    """Remove technical tokens while keeping ordinary tags as conversion input."""
-    value = str(prompt or "")
-    protected = _immutable_technical_tokens(value) if tokens is None else tokens
-    for token in dict.fromkeys(protected):
-        pattern = re.escape(token)
-        if not token.lower().startswith(("<lora:", "<lyco:", "<hypernet:")):
-            pattern = r"(?<![\w<])" + pattern + r"(?![\w>])"
-        value = re.sub(pattern, " ", value)
-    value = re.sub(r"\s*,\s*", ", ", value)
-    value = re.sub(r"(?:,\s*){2,}", ", ", value)
-    return value.strip(" ,")
-
-
-def _restore_immutable_technical_tokens(prompt: str, tokens: list[str]) -> str:
-    """Restore source spellings exactly once, including case-distinct loaders."""
-    value = str(prompt or "").strip().rstrip(" ,")
-    for token in dict.fromkeys(str(token).strip() for token in tokens if str(token).strip()):
-        pattern = re.escape(token)
-        if not token.lower().startswith(("<lora:", "<lyco:", "<hypernet:")):
-            pattern = r"(?<![\w<])" + pattern + r"(?![\w>])"
-        matches = list(re.finditer(pattern, value))
-        if len(matches) == 1:
-            continue
-        value = re.sub(pattern, " ", value)
-        value = re.sub(r"\s*,\s*", ", ", value)
-        value = re.sub(r"(?:,\s*){2,}", ", ", value).strip(" ,")
-        value = ", ".join(part for part in (value, token) if part)
-    return value
 
 
 def _finalize_generated_prompt(
@@ -2925,10 +2846,6 @@ def _finalize_generated_prompt(
     )
     if any(marker in lowered for marker in meta_markers):
         raise ValueError("Prompt 包含解释或自我审阅内容。")
-    if "daylight" in lowered and any(term in lowered for term in ("midnight", "moonlit", "nighttime")):
-        raise ValueError("Prompt 包含白天与夜晚冲突。")
-    if "indoors" in lowered and "outdoors" in lowered:
-        raise ValueError("Prompt 包含室内与室外冲突。")
     if str(safety or "").strip().upper() == "SFW" and not is_sfw_output(result):
         raise ValueError("SFW 校验拦截了成人内容。请修改要求，或明确切换为 NSFW 模式。")
     if preset in {"Danbooru Tags", "Pony / Illustrious Tags", "NoobAI Tags", "Anima Tags"}:
@@ -2987,8 +2904,8 @@ def _processed_kind_for_preset(preset: str) -> str:
 
 
 def _uses_llm_fixed_prompt_decision(preset: str, fixed_prompt: str) -> bool:
-    """Natural-language fixed prompts are resolved by the same LLM call that generates them."""
-    return bool(str(fixed_prompt or "").strip()) and _processed_kind_for_preset(preset) == "natural"
+    """Every fixed prompt is resolved by the same LLM call that generates it."""
+    return bool(str(fixed_prompt or "").strip())
 
 
 def _system_prompt_editor_value(preset, override="", base_model="Pony / Illustrious"):
@@ -3153,7 +3070,6 @@ def _run_llm_generation(
     source, provider, endpoint, model, api_key, initial_system, build_retry_system,
     finalize_result, runtime_connection, request_temperature, timeout, max_tokens,
     send_temperature, cancel_event=None, preserve_inference_settings=False,
-    gate_context=None, retry_limit=0, similarity_limit=0.82,
     retry_empty_result=False, candidate_quality=None, user_requirements="", protected_tokens=None,
 ):
     """Compatibility wrapper around the standalone generation kernel."""
@@ -3168,16 +3084,16 @@ def _run_llm_generation(
     return _run_llm_generation_impl(
         source, provider, endpoint, model, api_key, initial_system, build_retry_system,
         finalize_result, runtime_connection, request_temperature, timeout, max_tokens,
-        send_temperature, cancel_event, preserve_inference_settings, gate_context,
-        retry_limit, similarity_limit, retry_empty_result,
+        send_temperature, cancel_event, preserve_inference_settings,
+        retry_empty_result,
         credentials=CREDENTIALS, call_llm=call_llm,
         build_user_message=lambda request: build_user_message(request, user_requirements, protected_tokens),
         coerce_bool=_coerce_bool, fallback_request_kwargs=_fallback_request_kwargs,
         max_response_retries=_MAX_RESPONSE_RETRIES,
         candidate_quality=candidate_quality,
         protected_tokens=list(dict.fromkeys([
-            *extract_technical_tokens(source + "\n\n" + str(user_requirements or "")),
-            *(str(token) for token in (protected_tokens or [])),
+            *(extract_technical_tokens(source) if protected_tokens is None else (str(token) for token in protected_tokens)),
+            *extract_technical_tokens(str(user_requirements or "")),
         ])),
     )
 
@@ -3194,75 +3110,37 @@ def _prompt_quality_score(
     if any(marker in lowered for marker in ("let me ", "here is", "as an ai", "corrected prompt")):
         return float("-inf")
 
-    # Deterministic constraints are checked before softer format signals. This
-    # keeps an attractive-looking candidate from silently changing count,
-    # scene, negation, spatial intent, or a loader token. Inline delta output is
-    # intentionally exempt: its fixed prefix is composed by the caller and is
-    # checked after composition rather than requiring the delta to repeat it.
-    constraint_conflict_checker = globals().get("prompt_constraint_conflicts")
-    constraint_violation_checker = globals().get("prompt_constraint_violations")
-    if callable(constraint_conflict_checker):
-        try:
-            if constraint_conflict_checker(text):
-                return float("-inf")
-        except Exception:
-            LOGGER.exception("Prompt constraint conflict check failed")
-    if output_contract != "delta" and callable(constraint_violation_checker) and str(source or "").strip():
-        try:
-            if constraint_violation_checker(str(source), text):
-                return float("-inf")
-        except Exception:
-            LOGGER.exception("Prompt constraint violation check failed")
-
+    # Natural-language repetition and semantic conflicts are resolved in the LLM
+    # contract. Local checks here are limited to response and preset formatting.
     score = 0.0
     preset = _canonical_preset(preset)
     tag_mode = preset in {"Danbooru Tags", "Pony / Illustrious Tags", "NoobAI Tags", "Anima Tags", "Danbooru + Natural"}
     if tag_mode:
-        from prompt_studio_core import extract_loader_tokens
+        from prompt_studio_core import split_prompt_tags
 
-        loader_tokens = set(extract_loader_tokens(text))
+        parts = [item.strip() for item in split_prompt_tags(text) if item.strip()]
         canonicalizer = globals().get("canonicalize_booru_tags")
         if callable(canonicalizer):
             canonical = canonicalizer(text)
             tags = canonical.get("tags") or []
-            normalized_tags = [
-                str(tag).strip() if str(tag).strip() in loader_tokens
-                else re.sub(r"\s+", "_", str(tag).strip()).casefold()
-                for tag in tags if str(tag).strip()
-            ]
-            if len(normalized_tags) != len(set(normalized_tags)):
-                return float("-inf")
             if canonical.get("dictionary_found"):
                 unknown = canonical.get("unknown") or []
                 if tags:
                     score += 2.5 * (1.0 - (len(unknown) / len(tags)))
                     score -= min(2.0, len(unknown) * 0.12)
-        parts = [item.strip() for item in text.split(",") if item.strip()]
         if text.endswith(",") or ";" in text:
             return float("-inf")
         if any(item.count("(") != item.count(")") or item.count("[") != item.count("]") for item in parts):
             return float("-inf")
-        weighted_tag_re = re.compile(
-            r"^\(\s*([^():]+?)\s*:\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*\)$",
-            re.IGNORECASE,
-        )
-        quality_keys = []
         for item in parts:
-            probe = item
-            weighted = weighted_tag_re.fullmatch(item)
-            if weighted:
-                probe = weighted.group(1).strip()
-            elif ":" in item and not item.lower().startswith(("<lora:", "<lyco:", "<hypernet:")):
-                return float("-inf")
-            probe = probe.strip("[]() ")
-            if callable(canonicalizer):
-                canonical_probe = canonicalizer(probe)
-                canonical_values = canonical_probe.get("tags") or []
-                probe = canonical_values[0] if canonical_values else probe
-            quality_keys.append(probe if probe in loader_tokens
-                                else re.sub(r"\s+", "_", probe).casefold())
-        if len(quality_keys) != len(set(quality_keys)):
-            return float("-inf")
+            if ":" in item and not item.lower().startswith(("<lora:", "<lyco:", "<hypernet:")):
+                weighted = re.fullmatch(
+                    r"\(\s*[^():]+?\s*:\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*\)",
+                    item,
+                    re.IGNORECASE,
+                )
+                if weighted is None:
+                    return float("-inf")
         if base_model in {"Pony / Illustrious", "NoobAI"}:
             has_supplied_score_anchor = bool(re.search(r"\bscore_[a-z0-9_]+\b", str(source or ""), re.IGNORECASE))
             if not has_supplied_score_anchor and any(re.search(r"\bscore_[a-z0-9_]+\b", item, re.IGNORECASE) for item in parts):
@@ -3272,33 +3150,6 @@ def _prompt_quality_score(
         if any(term in lowered for term in ("masterpiece", "best quality", "ultra detailed", "8k", "artstation")):
             score -= 1.25
 
-    fixed_match = re.search(
-        r"FIXED PROMPT \(IMMUTABLE\):\n(.*?)(?:\n\nINLINE VARIATION REQUEST:|\n\nTECHNICAL TOKENS|$)",
-        str(source or ""),
-        re.IGNORECASE | re.DOTALL,
-    )
-    if fixed_match and output_contract == "delta":
-        fixed_text = fixed_match.group(1).strip()
-        combined = f"{fixed_text}, {text}" if fixed_text and text else fixed_text or text
-        if callable(constraint_conflict_checker):
-            try:
-                if constraint_conflict_checker(combined):
-                    return float("-inf")
-            except Exception:
-                LOGGER.exception("Combined fixed prompt conflict check failed")
-        if callable(constraint_violation_checker) and fixed_text:
-            try:
-                if constraint_violation_checker(fixed_text, combined):
-                    return float("-inf")
-            except Exception:
-                LOGGER.exception("Combined fixed prompt constraint check failed")
-    # Inline candidates contain only the delta; the browser validates fixed
-    # tokens after composing that delta with the untouched source prompt.
-    if fixed_match and output_contract != "delta":
-        for token in _immutable_technical_tokens(fixed_match.group(1)):
-            if token.casefold() not in text.casefold():
-                return float("-inf")
-        score += 8.0
     return score
 
 
@@ -3306,8 +3157,7 @@ def _generate(
     request, source_tags, preset, system_override, base_model, safety, nsfw_injection, user_instruction,
     provider, endpoint, model, api_key, temperature, timeout, max_tokens, send_temperature,
     remove_bad, remove_terms, shuffle, spaces, max_tags, structured_mode, region_count,
-    save_score, cache_result, source_kind="", source_ref="", cache_unrated=False,
-    cancel_event=None,
+    cache_result, cancel_event=None,
     batch_directive="", batch_history=None,
     connection_settings=None, preserve_inference_settings=False, inline_delta=False,
 ):
@@ -3322,13 +3172,7 @@ def _generate(
             source = source_tags_text or request_text
     if not source:
         return "", "", "请输入创作要求或源 Danbooru 标签。"
-    fixed_prompt_match = re.search(
-        r"FIXED PROMPT \(IMMUTABLE\):\n(.*?)(?:\n\nINLINE VARIATION REQUEST:|\n\nTECHNICAL TOKENS|$)",
-        source, re.IGNORECASE | re.DOTALL,
-    ) if inline_delta else None
-    fixed_prompt_text = fixed_prompt_match.group(1).strip() if fixed_prompt_match else ""
     from prompt_studio_core import extract_technical_tokens
-    fixed_prompt_tokens = extract_technical_tokens(fixed_prompt_text)
     examples = []
     effective_batch_directive = str(batch_directive or "").strip()
     # Batch variation is expressed in the request itself. Previous outputs are
@@ -3344,20 +3188,14 @@ def _generate(
     except ValueError as error:
         return "", "", f"生成失败：{_safe_error(error)}"
     runtime_connection = dict(connection_settings or _connection_settings(provider))
-    diversity = _diversity_settings()
-    quality_failure_reasons = []
     try:
         request_temperature = float(1.0 if temperature is None else temperature)
-        if effective_batch_directive and not inline_delta and diversity["batch_temperature_floor"]:
-            request_temperature = max(request_temperature, _MIN_INDEPENDENT_BATCH_TEMPERATURE)
         def build_retry_system(reason, attempt):
             if reason == "quality":
                 retry_key = "retry.inline.quality" if inline_delta else "retry.generate.quality"
             else:
                 retry_key = "retry.generate.response"
             retry_directive = prompt_rule(retry_key, _RUNTIME_PROMPTS[retry_key], attempt=attempt)
-            if reason == "quality" and quality_failure_reasons:
-                retry_directive += " Detected constraint issues: " + "; ".join(quality_failure_reasons[:6])
             return build_system_prompt(
                 preset, base_model, safety, nsfw_injection, user_instruction, examples,
                 static_tags, system_override, effective_batch_directive, operation_instruction,
@@ -3372,14 +3210,6 @@ def _generate(
                     original, candidate, preset, base_model,
                     output_contract="delta" if inline_delta else "complete",
                 )
-                if float(score) == float("-inf"):
-                    if inline_delta:
-                        quality_failure_reasons[:] = ["追加内容与固定 Prompt 中的明确约束冲突"]
-                    else:
-                        checker = globals().get("prompt_constraint_violations")
-                        quality_failure_reasons[:] = checker(original, candidate) if callable(checker) else []
-                else:
-                    quality_failure_reasons.clear()
                 return score
         result, system, diversity_retries_used = _run_llm_generation(
             source, provider, endpoint, model, api_key, system, build_retry_system,
@@ -3388,9 +3218,8 @@ def _generate(
                 max_tags, structured_mode, region_count,
             ), runtime_connection, request_temperature, timeout, max_tokens,
             send_temperature, cancel_event, preserve_inference_settings,
-            None, 0, 0.82,
             candidate_quality=candidate_quality, user_requirements=user_instruction,
-            protected_tokens=fixed_prompt_tokens,
+            protected_tokens=[] if inline_delta else extract_technical_tokens(source + "\n\n" + str(user_instruction or "")),
         )
     except LLMRequestError as error:
         if str(error) == "LLM request cancelled":
@@ -3405,13 +3234,7 @@ def _generate(
     cache_status = ""
     if cache_result and result:
         try:
-            DB.save_prompt(
-                result, "", preset, base_model, float(save_score or 0), source,
-                score_source="unrated",
-                score_reason="",
-                source_kind=source_kind or None, source_ref=source_ref or None,
-                dedupe=False,
-            )
+            DB.save_prompt(result, preset, base_model, source, dedupe=False)
         except Exception as error:
             LOGGER.exception("保存生成 Prompt 到缓存失败")
             cache_status = f"（缓存未写入：{_safe_error(error)}）"
@@ -3430,31 +3253,18 @@ def _generate_auto_loop(
     preset, base_model = _resolve_preset_model(preset, base_model)
     structured_mode = _canonical_output_mode(structured_mode)
     if cache_result:
-        identity = {
-            "request": str(request or "").strip(), "preset": preset, "system_override": system_override,
-            "base_model": base_model, "safety": safety, "nsfw_injection": nsfw_injection,
-            "user_instruction": user_instruction, "provider": provider, "endpoint": endpoint, "model": model,
-            "temperature": temperature, "max_tokens": max_tokens, "send_temperature": _coerce_bool(send_temperature, True),
-            "remove_bad": _coerce_bool(remove_bad, True),
-            "remove_terms": remove_terms, "shuffle": _coerce_bool(shuffle), "spaces": _coerce_bool(spaces),
-            "max_tags": max_tags, "structured_mode": structured_mode, "region_count": region_count,
-        }
-        fingerprint = hashlib.sha256(
-            json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()[:24]
-        source_ref = f"auto_loop:{fingerprint}"
         return _generate(
             request, "", preset, system_override, base_model, safety, nsfw_injection, user_instruction,
             provider, endpoint, model, api_key, temperature, timeout, max_tokens, send_temperature,
             remove_bad, remove_terms, shuffle, spaces, max_tags,
-            structured_mode, region_count, 0, True, "auto_loop", source_ref, True, _AUTO_LOOP_CANCEL,
+            structured_mode, region_count, True, _AUTO_LOOP_CANCEL,
             _independent_creative_directive(recipe=_lexicon_recipe(source=request)),
         )
     return _generate(
         request, "", preset, system_override, base_model, safety, nsfw_injection, user_instruction,
         provider, endpoint, model, api_key, temperature, timeout, max_tokens, send_temperature,
             remove_bad, remove_terms, shuffle, spaces, max_tags,
-            structured_mode, region_count, 0, False, "", "", False, _AUTO_LOOP_CANCEL,
+            structured_mode, region_count, False, _AUTO_LOOP_CANCEL,
             _independent_creative_directive(recipe=_lexicon_recipe(source=request)),
     )
 
@@ -3506,6 +3316,8 @@ def _expand_or_polish(
     # embeds any explicitly requested static references in its input.
     static_tags = []
     directive = "" if faithful_edit else str(batch_directive or "").strip()
+    if action_name == "Inline":
+        directive = INLINE_PROMPT_DECISION_DIRECTIVE
     if action_name == "Expand" and not directive:
         directive = _independent_creative_directive(recipe=())
     # Each request carries its own variation directive. Earlier outputs are not
@@ -3527,18 +3339,12 @@ def _expand_or_polish(
         request_temperature = float(1.0 if temperature is None else temperature)
     except (TypeError, ValueError):
         request_temperature = 1.0
-    diversity_settings = _diversity_settings() if directive else {}
-    if directive and not preserve_inference_settings and diversity_settings.get("batch_temperature_floor"):
-        request_temperature = max(request_temperature, _MIN_INDEPENDENT_BATCH_TEMPERATURE)
     runtime_connection = dict(connection_settings or _connection_settings(provider))
-    quality_failure_reasons = []
     try:
         def build_retry_system(reason, attempt):
             retry_reason = reason if reason in {"quality"} else "response"
             retry_key = f"retry.process.{retry_reason}"
             retry_directive = prompt_rule(retry_key, _RUNTIME_PROMPTS[retry_key], attempt=attempt)
-            if reason == "quality" and quality_failure_reasons:
-                retry_directive += " Detected constraint issues: " + "; ".join(quality_failure_reasons[:6])
             return build_transform_system(retry_directive)
 
         quality_checker = globals().get("_prompt_quality_score")
@@ -3546,11 +3352,6 @@ def _expand_or_polish(
         if callable(quality_checker):
             def candidate_quality(original, candidate):
                 score = quality_checker(original, candidate, preset, base_model, output_contract=output_contract)
-                if float(score) == float("-inf"):
-                    checker = globals().get("prompt_constraint_violations")
-                    quality_failure_reasons[:] = checker(original, candidate) if callable(checker) else []
-                else:
-                    quality_failure_reasons.clear()
                 return score
         result, _final_system, diversity_retries_used = _run_llm_generation(
             source, provider, endpoint, model, api_key, system, build_retry_system,
@@ -3559,7 +3360,7 @@ def _expand_or_polish(
                 max_tags, structured_mode, region_count, output_contract=output_contract,
             ), runtime_connection, request_temperature, timeout, max_tokens,
             send_temperature, cancel_event, preserve_inference_settings or faithful_edit,
-            None, 0, 0.82, retry_empty_result=True,
+            retry_empty_result=True,
             candidate_quality=candidate_quality,
             user_requirements=user_instruction,
             protected_tokens=protected_tokens,
@@ -3735,17 +3536,14 @@ def _normalize_png_batch_payload(payload):
 def _import_plugin_prompts(payload):
     try:
         data = _normalize_png_batch_payload(payload)
-        producer = data["producer"]["name"]
         records = [{
             "prompt": record["prompt"]["positive"],
-            "source_kind": "plugin_import",
-            "source_ref": f"{producer}:{record['record_id']}",
             "tags": record["image"]["filename"],
         } for record in data["records"]]
         if not records:
             return "没有可导入的 Prompt。", gr.update(), gr.update()
-        stats = DB.sync_external_prompts(records)
-        message = f"导入完成 · 新增 {stats['inserted']} · 更新 {stats['updated']} · 已有 {stats['unchanged']}"
+        stats = DB.save_prompts_batch(records, dedupe=True)
+        message = f"导入完成 · 新增 {stats['inserted']} · 已有 {stats['duplicates']}"
         return message, gr.update(), gr.update()
     except Exception as error:
         return f"导入失败：{html.escape(_safe_error(error))}", gr.update(), gr.update()
@@ -4400,11 +4198,12 @@ def apply_native_cache_context(processing) -> str | None:
                 raise ValueError("生成已中断，缓存未提交")
             original = str(record["prompt"] or "")
             technical_tokens = _immutable_technical_tokens(original)
-            source = _strip_immutable_technical_tokens(original, technical_tokens)
+            source = original
             if source:
                 result, status = _inline_cache_transform(
                     source, "Convert", "Krea 2 Natural", "Krea 2",
-                    "Preserve all character names, identities, appearance and explicit details. Convert tags to a natural image prompt. Do not add or alter technical tokens.", None,
+                    "Preserve all character names, identities, appearance and explicit details. Convert tags to a natural image prompt. Keep technical tokens exactly as provided.", None,
+                    protected_tokens=technical_tokens,
                 )
             else:
                 result, status = "", "源提示词仅包含技术标记"
@@ -4412,11 +4211,10 @@ def apply_native_cache_context(processing) -> str | None:
                 raise ValueError("生成已中断，缓存未提交")
             if source and not str(result or "").strip():
                 raise ValueError(f"Krea2 提示词转换失败：{status}")
-            result = _restore_immutable_technical_tokens(result, technical_tokens)
             merged = _native_cache_merge_prompt(
                 context["base_prompt"], result, context["write_mode"], context["marker"],
             )
-            converted_prompts.append(_restore_immutable_technical_tokens(merged, technical_tokens))
+            converted_prompts.append(merged)
         processing._llm_prompt_studio_krea_prompts = converted_prompts
     if shared is not None and getattr(processing, "styles", []):
         prompts = [shared.prompt_styles.apply_styles_to_prompt(prompt, processing.styles) for prompt in prompts]
@@ -4667,21 +4465,11 @@ def _test_fallback_connection(provider, endpoint, model, api_key, temperature, t
     return result.replace("连接成功", "备用连接成功", 1)
 
 
-def _compose_fixed_prompt(fixed_prompt, generated, preset):
-    """Compose tag-style fixed content with a model-generated delta."""
-    fixed = str(fixed_prompt or "").strip()
-    delta = remove_prompt_overlap(fixed, generated)
-    separator = ", " if _canonical_preset(preset) in {
-        "Danbooru Tags", "Pony / Illustrious Tags", "NoobAI Tags", "Anima Tags", "Danbooru + Natural",
-    } else "\n"
-    prompt = fixed + (separator + delta if fixed and delta else delta)
-    return delta, prompt
-
 def _inline_generate(
     request, source_tags, preset, system_override, base_model, safety, nsfw_injection, user_instruction,
     remove_bad, remove_terms, shuffle, spaces, max_tags,
-    structured_mode, region_count, save_score, cache_result, preserve_fixed_prompt=True,
-    cancel_event=None,
+    structured_mode, cache_result, preserve_fixed_prompt=True,
+    cancel_event=None, region_count=1,
 ):
     preset_key = _canonical_preset(preset)
     preset, base_model = _resolve_preset_model(preset_key, base_model)
@@ -4700,9 +4488,8 @@ def _inline_generate(
         )
     lock_source = bool(current_prompt and preserve_fixed_prompt)
     technical_tokens = []
-    natural_fixed_prompt = _uses_llm_fixed_prompt_decision(preset, current_prompt)
     inline_source = current_prompt
-    fixed_label = "FIXED PROMPT (SOURCE CONTEXT)" if natural_fixed_prompt else "FIXED PROMPT (IMMUTABLE)"
+    fixed_label = "FIXED PROMPT (SOURCE CONTEXT)"
     if variation_request and lock_source:
         inline_source = (
             f"{fixed_label}:\n{current_prompt}\n\nINLINE VARIATION REQUEST:\n{variation_request}"
@@ -4729,31 +4516,24 @@ def _inline_generate(
     else:
         inline_source = f"USER REQUEST (FOLLOW STRICTLY):\n{inline_source}" if inline_source else ""
     generation_mode = "Plain Prompt" if lock_source else structured_mode
-    fixed_contract = INLINE_FIXED_PROMPT_DIRECTIVE if natural_fixed_prompt else INLINE_DELTA_DIRECTIVE
+    fixed_contract = INLINE_PROMPT_DECISION_DIRECTIVE
     generated, system, status = _generate(
         "", inline_source, preset, system_override, base_model, safety, nsfw_injection, user_instruction,
         connection["provider"], connection["endpoint"], connection["model"], "",
         connection["temperature"], connection["timeout"], connection["max_tokens"], connection["send_temperature"],
         remove_bad, remove_terms, shuffle, spaces, max_tags,
-        generation_mode, region_count, save_score, cache_result and not lock_source, "", "", False, cancel_event,
-        (prompt_rule("inline_fixed" if natural_fixed_prompt else "inline", fixed_contract) + "\n\n" if lock_source else "")
+        generation_mode, region_count, cache_result and not lock_source, cancel_event,
+        prompt_rule("inline_fixed" if lock_source else "inline", fixed_contract) + "\n\n"
         + _independent_creative_directive(recipe=_lexicon_recipe(source=inline_source)),
         connection_settings=connection, preserve_inference_settings=True,
-        inline_delta=lock_source and not natural_fixed_prompt,
+        inline_delta=False,
     )
-    if generated and natural_fixed_prompt and technical_tokens:
-        # Technical controls are the one deterministic safety boundary. Natural
-        # language overlap and wording remain entirely under the model's decision.
-        generated = _restore_immutable_technical_tokens(generated, technical_tokens)
     if generated and lock_source and cache_result:
-        cached_prompt = generated if natural_fixed_prompt else _compose_fixed_prompt(current_prompt, generated, preset)[1]
+        cached_prompt = generated
         if structured_mode not in {"Plain Prompt", "普通提示词"}:
             cached_prompt = regional_format(cached_prompt, structured_mode, int(region_count or 1))
         try:
-            DB.save_prompt(
-                cached_prompt, "", preset, base_model, float(save_score or 0), inline_source,
-                score_source="unrated", score_reason="", dedupe=False,
-            )
+            DB.save_prompt(cached_prompt, preset, base_model, inline_source, dedupe=False)
         except Exception as error:
             LOGGER.exception("保存内嵌生成 Prompt 到缓存失败")
             status += f"（缓存未写入：{_safe_error(error)}）"
@@ -4803,7 +4583,7 @@ def inject_inline_before_negative(component, **kwargs):
 
 def _inline_cache_transform(source, action, preset, base_model, instruction, cancel_event,
                             workflow_settings=None, connection_settings=None, system_override=None,
-                            batch_directive="", previous_outputs=None):
+                            batch_directive="", previous_outputs=None, protected_tokens=None):
     workflow = dict(_workflow_settings() if workflow_settings is None else workflow_settings)
     connection = dict(_transform_llm_settings() if connection_settings is None else connection_settings)
     preset, base_model = _resolve_preset_model(preset, base_model)
@@ -4818,7 +4598,7 @@ def _inline_cache_transform(source, action, preset, base_model, instruction, can
         workflow["remove_bad"], workflow["remove_terms"], workflow["shuffle"], workflow["spaces"],
         workflow["max_tags"], "Plain Prompt", 1, cancel_event,
         batch_directive=batch_directive, previous_outputs=previous_outputs,
-        connection_settings=connection, preserve_inference_settings=True,
+        connection_settings=connection, preserve_inference_settings=True, protected_tokens=protected_tokens,
     )
 
 
@@ -4856,19 +4636,16 @@ def _inline_cache_stage_message(stage, prefix=""):
 
 def _save_inline_processed_result(stage, record, result):
     """Persist an inline transformation in the separate processed-result DB."""
-    run_id = str((stage or {}).get("run_id") or "inline")
     source_id = str((record or {}).get("id") or "")
     source_namespace = str(
         (record or {}).get("_cache_source")
         or (stage or {}).get("config", {}).get("source_namespace")
         or "cache"
     )
-    source_ref = f"inline_processed:{run_id}:{source_namespace}:{source_id}"
     result_id = RESULT_DB.save_prompt(
-        str(result or "").strip(), "", (stage or {}).get("config", {}).get("preset", "Danbooru Tags"),
-        (stage or {}).get("config", {}).get("resolved_model", ""), 0,
-        tags="" if source_namespace == "input" else f"source_cache_id:{source_id}", score_source="processed",
-        source_kind="inline_processed", source_ref=source_ref, dedupe=False,
+        str(result or "").strip(), (stage or {}).get("config", {}).get("preset", "Danbooru Tags"),
+        (stage or {}).get("config", {}).get("resolved_model", ""),
+        "" if source_namespace == "input" else f"source_cache_id:{source_id}", dedupe=False,
     )
     return int(result_id)
 
@@ -5284,7 +5061,7 @@ def _inline_cache_process_prompt(source, action, model_preset, instruction, canc
 def _inline_cache_run(scope, record, source, query, output_mode, base_model_filter,
                       action, preset, base_model, instruction, cancel_id):
     records = [record] if scope == "当前记录" and record else (
-        _cache_records(query, 0, output_mode, base_model_filter, limit=None)
+        _cache_records(query, output_mode, base_model_filter, limit=None)
         if scope == "全部筛选结果" else [])
     canonical_preset = _canonical_preset(preset)
     _, resolved_model = _resolve_preset_model(canonical_preset, base_model)
@@ -6008,32 +5785,12 @@ def _wd14_save_records(records, base_model, *filters, output_mode="Danbooru Tags
         labels = details.get("tags") or []
         raw_tags = ", ".join(str(item.get("tag") or "").strip() for item in labels
                               if isinstance(item, dict) and str(item.get("tag") or "").strip())
-        identity = {
-            "path": str(record.get("path") or ""),
-            "model_path": str(details.get("model_path") or ""),
-            "family": str(details.get("family") or ""),
-            "threshold": details.get("threshold"),
-            "character_threshold": details.get("character_threshold"),
-        }
-        if not identity["path"]:
-            identity["prompt"] = record["prompt"]
-            identity["output_mode"] = output_mode
-            identity["base_model"] = base_model
-        source_ref = hashlib.sha256(json.dumps(identity, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
-        family = str(details.get("family") or "WD14/CL Tagger")
-        model_name = Path(str(details.get("model_path") or "")).name or "unknown model"
-        score_reason = (
-            f"{family} model prediction; not original Booru annotation. Model: {model_name}; "
-            f"thresholds: general={details.get('threshold', 'unknown')}, "
-            f"character={details.get('character_threshold', 'unknown')}"
-        )
         cache_records.append({
             "prompt": record["prompt"], "output_mode": output_mode, "base_model": base_model,
-            "source_kind": "wd14", "source_ref": source_ref, "tags": raw_tags,
-            "score_reason": score_reason,
+            "tags": raw_tags,
         })
-    stats = DB.sync_external_prompts(cache_records)
-    return (f"已保存到缓存：新增 {stats['inserted']} · 更新 {stats['updated']} · 已有 {stats['unchanged']}", *_filtered_cache_updates(*filters))
+    stats = DB.save_prompts_batch(cache_records, dedupe=True)
+    return (f"已保存到缓存：新增 {stats['inserted']} · 已有 {stats['duplicates']}", *_filtered_cache_updates(*filters))
 
 
 def _wd14_save_single(prompt, record, base_model, output_mode="Danbooru Tags", *filters):
@@ -6081,7 +5838,7 @@ def _api_generate(payload: dict[str, Any]):
         "temperature": saved_connection["temperature"], "timeout": saved_connection["timeout"],
         "max_tokens": saved_connection["max_tokens"], "send_temperature": saved_connection["send_temperature"],
         "remove_bad": True, "remove_terms": "", "shuffle": False, "spaces": False, "max_tags": 0,
-        "structured_mode": "Plain Prompt", "region_count": 1, "save_score": 0, "cache_result": False,
+        "structured_mode": "Plain Prompt", "region_count": 1, "cache_result": False,
         "nsfw_injection": "", "user_instruction": "", "source_tags": "",
     }
     payload = dict(payload or {})
@@ -6139,7 +5896,6 @@ def _api_generate(payload: dict[str, Any]):
         max_tags=values["max_tags"],
         structured_mode=values["structured_mode"],
         region_count=values["region_count"],
-        save_score=values["save_score"],
         cache_result=values["cache_result"],
     )
     if not generated:
@@ -6202,7 +5958,7 @@ def _api_inline_generate(payload: dict[str, Any]):
                 _load_system_prompt_profile(preset, base_model)[0], base_model, safety, workflow["nsfw_injection"],
                 workflow["user_instruction"], workflow["remove_bad"], workflow["remove_terms"],
                 workflow["shuffle"], workflow["spaces"], workflow["max_tags"],
-                workflow["structured_mode"], workflow["region_count"], workflow["save_score"],
+                workflow["structured_mode"],
                 payload.get("cache_result", workflow["cache_result"]),
                 preserve_fixed_prompt=preserve_fixed_prompt,
                 cancel_event=cancel_event,
@@ -6212,19 +5968,13 @@ def _api_inline_generate(payload: dict[str, Any]):
     fixed_prompt = source_prompt if preserve_fixed_prompt else ""
     if not generated and not fixed_prompt:
         raise ValueError(status)
-    natural_fixed_prompt = _uses_llm_fixed_prompt_decision(preset, fixed_prompt)
-    if natural_fixed_prompt:
-        # The natural-language model has already judged, merged and rewritten the
-        # fixed source. Keep the original fixed prompt for traceability, while
-        # exposing the model result as the complete prompt for the browser.
-        delta, prompt, output_mode = None, (generated or fixed_prompt).strip(), "replace"
-    else:
-        delta, prompt = _compose_fixed_prompt(fixed_prompt, generated, preset)
-        output_mode = "delta" if fixed_prompt else "replace"
+    # Every model result is complete. A fixed prompt was supplied as source
+    # context, and the LLM returned the final version after resolving overlap.
+    delta, prompt, output_mode = None, (generated or fixed_prompt).strip(), "replace"
     if fixed_prompt and workflow["structured_mode"] not in {"Plain Prompt", "普通提示词"}:
         prompt = regional_format(prompt, workflow["structured_mode"], int(workflow["region_count"] or 1))
     return {
-        "prompt": prompt if natural_fixed_prompt else generated,
+        "prompt": prompt,
         "delta": delta,
         "final_prompt": prompt,
         "fixed_prompt": fixed_prompt,
@@ -6512,7 +6262,6 @@ def on_ui_tabs():
                             shuffle = gr.Checkbox(label="打乱标签", value=workflow["shuffle"])
                             spaces = gr.Checkbox(label="下划线转空格", value=workflow["spaces"])
                             max_tags = gr.Slider(label="标签上限（0=不限）", minimum=0, maximum=200, value=workflow["max_tags"], step=1)
-                        save_score = gr.Number(value=0, visible=False)
                         cache_result = gr.State(True)
                         batch_base_prompt = source_tags
                 with gr.Row(elem_classes=["lps-generation-destination", "lps-toolbar"]):
@@ -6598,7 +6347,6 @@ def on_ui_tabs():
             generation_shuffle = shuffle
             generation_spaces = spaces
             generation_max_tags = max_tags
-            generation_save_score = save_score
             generation_cache_result = cache_result
 
             with gr.Tab("缓存", elem_id="llm_prompt_studio_library_tab") as cache_tab:
@@ -6660,7 +6408,6 @@ def on_ui_tabs():
 
                 with gr.Row(elem_classes=["lps-filter-bar"]):
                     cache_query = gr.Textbox(label="搜索缓存", placeholder="按提示词内容搜索", scale=4)
-                    cache_min_score = gr.Number(value=0, visible=False)
                     cache_output_filter = gr.Dropdown(label="格式", choices=["全部"] + PRESET_UI_CHOICES, value="全部", scale=2)
                     cache_model_filter = gr.Dropdown(label="目标模型", choices=["全部"] + MODEL_UI_CHOICES, value="全部", scale=2)
                 with gr.Row(elem_classes=["lps-pagination-bar"]):
@@ -6920,7 +6667,7 @@ def on_ui_tabs():
                     prompt_requirements_status = gr.Markdown(elem_classes=["lps-status"])
                 diversity_initial = _diversity_settings()
                 with gr.Accordion("批量创作", open=False, elem_classes=["lps-settings-panel"]):
-                    gr.Markdown("批量请求会按每条指令独立生成，词库配方和温度下限仅用于控制创作方向。")
+                    gr.Markdown("批量请求会按每条指令独立生成，开启词库配方后优先使用精选词库提供变化方向。")
                     with gr.Row():
                         diversity_recipe_enabled = gr.Checkbox(
                             label="词库配方", value=diversity_initial["recipe_enabled"],
@@ -6930,10 +6677,6 @@ def on_ui_tabs():
                             label="配方维度", value=diversity_initial["recipe_dimensions"],
                             minimum=1, maximum=6, precision=0,
                             elem_id="llm_prompt_studio_diversity_recipe_dimensions",
-                        )
-                        diversity_batch_temperature_floor = gr.Checkbox(
-                            label=f"批量温度下限（{_MIN_INDEPENDENT_BATCH_TEMPERATURE}）", value=diversity_initial["batch_temperature_floor"],
-                            elem_id="llm_prompt_studio_diversity_batch_temperature_floor",
                         )
                     with gr.Row(elem_classes=["lps-primary-actions"]):
                         diversity_save = gr.Button("保存", variant="primary", elem_id="llm_prompt_studio_diversity_save")
@@ -6988,7 +6731,6 @@ def on_ui_tabs():
                 shuffle = generation_shuffle
                 spaces = generation_spaces
                 max_tags = generation_max_tags
-                save_score = generation_save_score
                 cache_result = generation_cache_result
             with gr.Tab("更多", elem_id="llm_prompt_studio_tools_tab"):
                 with gr.Tabs(elem_id="llm_prompt_studio_tools_tabs"):
@@ -7135,9 +6877,7 @@ def on_ui_tabs():
             outputs=[nsfw_injection, user_instruction, prompt_requirements_status],
             queue=False, trigger_mode="always_last", show_progress="hidden",
         )
-        diversity_controls = [
-            diversity_recipe_enabled, diversity_recipe_dimensions, diversity_batch_temperature_floor,
-        ]
+        diversity_controls = [diversity_recipe_enabled, diversity_recipe_dimensions]
         diversity_save.click(
             _save_diversity_settings,
             inputs=diversity_controls,
@@ -7282,7 +7022,7 @@ def on_ui_tabs():
         generate_tab.select(_load_active_connection_settings, outputs=generation_settings_outputs)
         connection_tab.select(_load_active_connection_settings, outputs=generation_settings_outputs)
         connection_tab.select(_load_transform_settings, outputs=transform_settings_outputs)
-        cache_filter_inputs = [cache_query, cache_min_score, cache_output_filter, cache_model_filter]
+        cache_filter_inputs = [cache_query, cache_output_filter, cache_model_filter]
         png_collector_pull.click(
             fn=None,
             outputs=png_batch_status,
@@ -7375,10 +7115,10 @@ def on_ui_tabs():
         cache_tab.select(_cache_page_update, inputs=[*cache_filter_inputs, cache_page], outputs=page_outputs)
         refresh.click(_cache_page_update, inputs=cache_filter_inputs, outputs=page_outputs)
         cache_query.submit(_cache_page_update, inputs=cache_filter_inputs, outputs=page_outputs)
-        clear_filters.click(_clear_cache_filters, outputs=[cache_query, cache_min_score, cache_output_filter, cache_model_filter, table, selected_records, cache_status]).then(lambda: 1, outputs=cache_page, queue=False)
+        clear_filters.click(_clear_cache_filters, outputs=[cache_query, cache_output_filter, cache_model_filter, table, selected_records, cache_status]).then(lambda: 1, outputs=cache_page, queue=False)
         cache_page.submit(_cache_page_update, inputs=[*cache_filter_inputs, cache_page], outputs=page_outputs)
-        cache_previous.click(lambda q, score, fmt, model, page: _cache_page_update(q, score, fmt, model, (page or 1) - 1), inputs=[*cache_filter_inputs, cache_page], outputs=page_outputs)
-        cache_next.click(lambda q, score, fmt, model, page: _cache_page_update(q, score, fmt, model, (page or 1) + 1), inputs=[*cache_filter_inputs, cache_page], outputs=page_outputs)
+        cache_previous.click(lambda q, fmt, model, page: _cache_page_update(q, fmt, model, (page or 1) - 1), inputs=[*cache_filter_inputs, cache_page], outputs=page_outputs)
+        cache_next.click(lambda q, fmt, model, page: _cache_page_update(q, fmt, model, (page or 1) + 1), inputs=[*cache_filter_inputs, cache_page], outputs=page_outputs)
         cache_output_filter.input(_cache_page_update, inputs=cache_filter_inputs, outputs=page_outputs)
         cache_model_filter.input(_cache_page_update, inputs=cache_filter_inputs, outputs=page_outputs)
         edit_inputs = [edit_operation, edit_find, edit_value, *cache_filter_inputs]

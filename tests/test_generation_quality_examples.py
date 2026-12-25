@@ -13,7 +13,7 @@ from prompt_studio_generation import run_llm_generation
 
 
 class CandidateQualityTests(unittest.TestCase):
-    def run_generation(self, responses, quality, similarity):
+    def run_generation(self, responses, quality):
         calls = []
         response_iter = iter(responses)
 
@@ -40,16 +40,12 @@ class CandidateQualityTests(unittest.TestCase):
             build_user_message=lambda source: source,
             coerce_bool=bool,
             fallback_request_kwargs=lambda connection: {},
-            gate_context=["existing output"],
-            retry_limit=1,
-            similarity_limit=0.5,
-            worst_content_similarity=similarity,
             max_response_retries=1,
             candidate_quality=quality,
         )
         return result, calls
 
-    def test_similarity_parameters_do_not_trigger_candidate_retry(self):
+    def test_valid_candidate_does_not_retry_for_similarity(self):
         quality_calls = []
 
         def quality(source, candidate):
@@ -57,9 +53,7 @@ class CandidateQualityTests(unittest.TestCase):
             return {"first candidate": 0.4, "better candidate": 0.9}[candidate]
 
         result, calls = self.run_generation(
-            ["first candidate", "better candidate"],
-            quality,
-            similarity=lambda candidate, context, source: 0.8,
+            ["first candidate", "better candidate"], quality,
         )
 
         self.assertEqual(result[0], "first candidate")
@@ -72,9 +66,7 @@ class CandidateQualityTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "未通过质量校验"):
             self.run_generation(
-                ["candidate one", "candidate two"],
-                invalid_quality,
-                similarity=lambda candidate, context, source: 0.1,
+                ["candidate one", "candidate two"], invalid_quality,
             )
 
 

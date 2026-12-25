@@ -75,8 +75,6 @@ class SinglePromptProcessingTests(unittest.TestCase):
         record = self.result_db.list_prompts()[0]
         self.assertEqual(record["prompt"], "processed prompt")
         self.assertEqual((record["output_mode"], record["base_model"]), ("Tags", "resolved-model"))
-        self.assertEqual(record["source_kind"], "inline_processed")
-        self.assertIn(":input:", record["source_ref"])
         self.assertEqual(record["tags"], "")
         self.assertEqual(self.raw_db.list_prompts()[0]["prompt"], "existing raw prompt")
         self.assertEqual(self.raw_db.count_prompts(), 1)
@@ -102,8 +100,6 @@ class SinglePromptProcessingTests(unittest.TestCase):
         records = self.result_db.list_prompts()
         self.assertEqual(len(records), 3)
         self.assertEqual({record["prompt"] for record in records}, {"processed prompt"})
-        self.assertEqual(len({record["source_ref"] for record in records}), 3)
-        self.assertTrue(all(":input:" in record["source_ref"] for record in records))
         self.assertEqual(self.raw_db.count_prompts(), 1)
         self.assert_resources_released()
 

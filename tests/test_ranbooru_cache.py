@@ -41,32 +41,22 @@ class RanbooruCacheTests(unittest.TestCase):
         connection.commit()
         connection.close()
 
-    def test_source_limit_prefers_high_score_and_stable_id_order(self):
-        result = load_ranbooru_cache(
-            self.path,
-            content_mode="tags",
-            source_limit=2,
-        )
-
+    def test_mapped_records_contain_no_retired_source_or_score_fields(self):
+        result = load_ranbooru_cache(self.path, content_mode="tags", source_limit=2)
         self.assertEqual(result["loaded_sources"], 2)
-        self.assertEqual([record["_ranbooru_id"] for record in result["records"]], ["2", "3"])
-        self.assertEqual([record["_ranbooru_score"] for record in result["records"]], [900, 900])
-        self.assertEqual(result["records"][0]["_ranbooru_rating"], "e")
-        self.assertEqual(result["records"][1]["source_ref"].split(":")[-1], "tags")
+        for record in result["records"]:
+            self.assertEqual(set(record), {"prompt", "output_mode", "base_model", "tags"})
+            self.assertFalse({"source_kind", "source_ref", "score", "score_source", "score_reason",
+                              "score_model", "_ranbooru_id", "_ranbooru_score", "_ranbooru_rating"}
+                             & record.keys())
 
-    def test_score_and_rating_filters_apply_before_high_score_limit(self):
+    def test_rating_filter_still_applies_before_source_limit(self):
         result = load_ranbooru_cache(
-            self.path,
-            content_mode="tags",
-            rating_filter="sfw",
-            min_source_score=400,
-            source_limit=1,
+            self.path, content_mode="tags", rating_filter="sfw", source_limit=1,
         )
-
-        self.assertEqual(result["total_sources"], 2)
+        self.assertEqual(result["total_sources"], 3)
         self.assertEqual(result["loaded_sources"], 1)
-        self.assertEqual(result["records"][0]["_ranbooru_id"], "3")
-        self.assertEqual(result["records"][0]["_ranbooru_rating"], "g")
+        self.assertEqual(result["records"][0]["prompt"], "high, safe")
 
 
 if __name__ == "__main__":

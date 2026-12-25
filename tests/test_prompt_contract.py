@@ -103,7 +103,7 @@ class UiPromptTests(unittest.TestCase):
 
     def test_prompt_page_keeps_diversity_runtime_internal(self):
         self.assertIn('with gr.Tab("提示词"', self.source)
-        for key in ("recipe_enabled", "recipe_dimensions", "batch_temperature_floor"):
+        for key in ("recipe_enabled", "recipe_dimensions"):
             self.assertIn(f'"{key}"', self.source, key)
         for removed_key in ("similarity_threshold", "memory_enabled", "source_fold_duplicates"):
             self.assertNotIn(f'"{removed_key}"', self.source, removed_key)
@@ -127,12 +127,12 @@ class UiPromptTests(unittest.TestCase):
         self.assertNotIn("TAG FIDELITY", PROMPT_POLICY_V3)
 
     def test_inline_contract_keeps_token_exclusion_and_conciseness(self):
-        self.assertIn("Never echo the source Prompt twice.", self.source)
-        self.assertIn("excluded from semantic variation", self.source)
-        self.assertIn("one concise English expansion", self.source)
+        self.assertIn("decide in this single generation which details or tags to retain, merge, rewrite or remove", self.source)
+        self.assertIn("Do not mechanically copy the fixed prompt", self.source)
+        self.assertIn("Preserve technical tokens", self.source)
 
     def test_batch_contract_keeps_recipe_conditional(self):
-        self.assertIn("Use a listed hint only when it naturally supports this one image", self.source)
+        self.assertIn("Treat listed hints as the primary source of allowed variation", self.source)
         self.assertIn("drop that item without replacement instead of changing the fixed content", self.source)
         self.assertIn("Use only when compatible with fixed facts, actions and setting and allowed by the request", self.source)
         self.assertIn("Vary only dimensions the user leaves open", PROMPT_POLICY_V3)

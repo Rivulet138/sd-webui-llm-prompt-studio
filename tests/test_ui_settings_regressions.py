@@ -1,9 +1,7 @@
 """Standalone UI settings regressions with temporary stores and fake providers."""
 import ast
-import random
 import sys
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,13 +12,11 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from prompt_studio_core import (
     PROVIDER_PROFILES,
     CredentialStore,
-    LLMRequestError,
     StudioDB,
     get_provider_profile,
     normalize_sampling,
     validate_endpoint,
 )
-from prompt_studio_generation import run_llm_generation
 from test_queue_regressions import ui_functions
 
 
@@ -759,125 +755,6 @@ class WildcardDirectoryTests(unittest.TestCase):
         self.assertEqual(matches["choices"], ["default_term"])
 
 
-class BatchTemperatureFloorTests(unittest.TestCase):
-    def setUp(self):
-        self.connection = dict(retry_count=3, top_p=0.72, top_k=21, thinking_enabled=True,
-                               thinking_budget=1024, reasoning_effort="high")
-        self.settings = dict(batch_temperature_floor=True, recipe_enabled=False,
-                             retry_limit=1, similarity_threshold=0.82)
-        self.provider = Mock(return_value="1girl, reading")
-        self.similarity = Mock(side_effect=[1.0, 0.0])
-        self.runner = Mock(side_effect=run_llm_generation)
-        self.api = ui_functions(
-            "_coerce_bool", "_generate", "_batch_generate", "_run_llm_generation",
-            constants=("_MIN_INDEPENDENT_BATCH_TEMPERATURE", "_MAX_CONTENT_SIMILARITY",
-                       "_MAX_RESPONSE_RETRIES"),
-            _canonical_provider=lambda value: value,
-            _resolve_preset_model=lambda preset, model: (preset, model),
-            _canonical_output_mode=lambda value: value,
-            _connection_settings=lambda *args: dict(self.connection),
-            _diversity_settings=lambda: dict(self.settings),
-            _recent_diverse_outputs=lambda source: [],
-            _diversity_exclusion_terms_from_outputs=lambda *args: [],
-            _remember_diverse_output=Mock(),
-            build_operation_instruction=lambda *args: "Generate",
-            build_system_prompt=lambda *args, **kwargs: "system",
-            _finalize_generated_prompt=lambda raw, *args: raw,
-            LLMRequestError=LLMRequestError, _safe_error=str,
-            _BATCH_CONTEXT=threading.local(), _BATCH_LOCK=threading.Lock(),
-            _BATCH_CONTROL_LOCK=threading.Lock(), _BATCH_CANCEL=threading.Event(),
-            _BATCH_ACTIVE_TASK_ID="", random=random,
-            _normalize_generation_count=int,
-            _build_inspiration_sources=lambda *args: (["a girl reading"], {}),
-            _parse_batch_sources=lambda text: ([text], {}),
-            _independent_batch_directive=lambda *args, **kwargs: "Vary allowed details.",
-            _filtered_cache_updates=lambda *args: ({}, {}),
-            _batch_output=lambda *args, **kwargs: (args, kwargs),
-            gr=SimpleNamespace(update=lambda **values: values),
-            DB=SimpleNamespace(save_prompts_batch=Mock(return_value=dict(
-                inserted=1, duplicates=0, updated=0))),
-            _run_llm_generation_impl=self.runner,
-            CREDENTIALS=SimpleNamespace(resolve=lambda *args: "resolved-key"),
-            call_llm=self.provider, build_user_message=lambda *args: "user message",
-            _fallback_request_kwargs=lambda connection: {},
-            _worst_content_similarity=self.similarity,
-        )
-        self.arguments = dict(
-            preset="Danbooru Tags", system_override="", base_model="", safety="SFW",
-            nsfw_injection="", user_instruction="", provider="OpenAI Compatible",
-            endpoint="http://localhost/v1", model="fake", api_key="", temperature=0.0,
-            timeout=73, max_tokens=1234, send_temperature=True,
-            remove_bad=False, remove_terms="", shuffle=False, spaces=False, max_tags=0,
-            structured_mode="Plain Prompt", region_count=1,
-        )
-
-    def generate(self, **changes):
-        arguments = dict(self.arguments, request="a girl reading", source_tags="",
-                         save_score=0, cache_result=False, batch_directive="Vary allowed details.",
-                         preserve_inference_settings=True)
-        arguments.update(changes)
-        result, _, status = self.api._generate(**arguments)
-        self.assertEqual(result, "1girl, reading", status)
-
-    def assert_inference_settings(self, temperature, preserved=True):
-        self.assertTrue(self.provider.called)
-        for call in self.provider.call_args_list:
-            self.assertEqual(call.args[6:10], (temperature, 73, 1234, self.arguments["send_temperature"]))
-            for key, value in self.connection.items():
-                provider_key = "max_retries" if key == "retry_count" else key
-                self.assertEqual(call.kwargs[provider_key], value)
-        for call in self.runner.call_args_list:
-            self.assertEqual(call.args[14], preserved)
-        self.assertEqual(self.connection, dict(retry_count=3, top_p=0.72, top_k=21,
-                                             thinking_enabled=True, thinking_budget=1024,
-                                             reasoning_effort="high"))
-
-    def test_explicit_floor_applies_with_preserved_inference_settings(self):
-        self.generate()
-        self.assert_inference_settings(self.api._MIN_INDEPENDENT_BATCH_TEMPERATURE)
-
-    def test_floor_applies_without_similarity_retry(self):
-        self.generate(batch_history=["1girl, reading"])
-        self.assertEqual(self.provider.call_count, 1)
-        self.assert_inference_settings(self.api._MIN_INDEPENDENT_BATCH_TEMPERATURE)
-
-    def test_batch_entry_point_honors_opt_in_and_preserves_other_settings(self):
-        output = list(self.api._batch_generate(
-            source_text="a girl reading", skip_existing=False, skip_failed=False,
-            generation_count=1, **self.arguments,
-        ))
-        self.assertTrue(output)
-        self.assertEqual(output[-1][1]["result_rows"][0][2], "1girl, reading")
-        self.assert_inference_settings(self.api._MIN_INDEPENDENT_BATCH_TEMPERATURE)
-        self.api.DB.save_prompts_batch.assert_called_once()
-        self.assertFalse(self.api._BATCH_LOCK.locked())
-
-    def test_disabled_floor_keeps_zero_temperature(self):
-        self.settings["batch_temperature_floor"] = False
-        self.generate(batch_history=["1girl, reading"])
-        self.assertEqual(self.provider.call_count, 1)
-        self.assert_inference_settings(0.0)
-
-    def test_ordinary_generation_keeps_zero_temperature(self):
-        self.generate(batch_directive="")
-        self.assert_inference_settings(0.0)
-
-    def test_inline_delta_keeps_zero_temperature(self):
-        self.generate(inline_delta=True)
-        self.assert_inference_settings(0.0)
-
-    def test_floor_does_not_reduce_higher_temperature(self):
-        self.generate(temperature=1.4)
-        self.assert_inference_settings(1.4)
-
-    def test_floor_preserves_send_temperature_switch(self):
-        self.arguments["send_temperature"] = False
-        self.generate()
-        self.assert_inference_settings(self.api._MIN_INDEPENDENT_BATCH_TEMPERATURE)
-
-    def test_floor_still_applies_when_inference_preservation_is_disabled(self):
-        self.generate(preserve_inference_settings=False)
-        self.assert_inference_settings(self.api._MIN_INDEPENDENT_BATCH_TEMPERATURE, preserved=False)
 
 
 if __name__ == "__main__":

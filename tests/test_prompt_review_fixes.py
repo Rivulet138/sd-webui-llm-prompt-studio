@@ -71,7 +71,7 @@ class PromptReviewFixTests(unittest.TestCase):
                 build_user_message=lambda request: build_user_message(request, user_requirements),
                 coerce_bool=bool,
                 fallback_request_kwargs=lambda connection: {},
-                worst_content_similarity=similarity, max_response_retries=1,
+                max_response_retries=1,
             )
 
         connection = dict(
@@ -82,7 +82,7 @@ class PromptReviewFixTests(unittest.TestCase):
         api = ui_functions(
             "_coerce_bool", "_finalize_generated_prompt", "_generate", "_expand_or_polish", "_inline_generate",
             "_canonical_preset", "_canonical_base_model", "_resolve_preset_model",
-            constants=("INLINE_DELTA_DIRECTIVE", "PRESET_UI_CHOICES", "MODEL_UI_CHOICES",
+            constants=("INLINE_PROMPT_DECISION_DIRECTIVE", "PRESET_UI_CHOICES", "MODEL_UI_CHOICES",
                        "PRESET_VALUE_ALIASES", "BASE_MODEL_VALUE_ALIASES", "PRESET_MODEL_OVERRIDES",
                        "MODEL_PRESET_SELECTIONS"),
             _canonical_output_mode=lambda value: value,
@@ -92,7 +92,7 @@ class PromptReviewFixTests(unittest.TestCase):
             _diversity_exclusion_terms_from_outputs=Mock(return_value=[]),
             _remember_diverse_output=Mock(),
             _diversity_settings=Mock(return_value=dict(
-                retry_limit=0, similarity_threshold=0.82, batch_temperature_floor=False)),
+                )),
             _connection_settings=lambda *args: connection,
             _workflow_settings=lambda: workflow, _save_workflow_values=Mock(),
             _lexicon_recipe=Mock(return_value=[]), _independent_creative_directive=lambda **kwargs: "",
@@ -102,8 +102,8 @@ class PromptReviewFixTests(unittest.TestCase):
             build_system_prompt=build_system_prompt, build_operation_instruction=build_operation_instruction,
             is_sfw_output=is_sfw_output, process_tags=process_tags,
             canonicalize_booru_tags=quality._prompt_quality_score.__globals__["canonicalize_booru_tags"],
-            regional_format=regional_format, _MIN_INDEPENDENT_BATCH_TEMPERATURE=0.8,
-            _MAX_CONTENT_SIMILARITY=0.82, _safe_error=str, LLMRequestError=RuntimeError,
+            regional_format=regional_format,
+            _safe_error=str, LLMRequestError=RuntimeError,
             _BATCH_CONTEXT=SimpleNamespace(), DB=Mock(),
         )
         api.similarity = similarity
@@ -122,8 +122,7 @@ class PromptReviewFixTests(unittest.TestCase):
             values["preset"] = MODEL_PRESET_FORMATS.get(changes["base_model"], values["preset"])
         if action == "Inline":
             return api._inline_generate(
-                values.pop("request", "reading by a window"), values.pop("source", "1girl"),
-                save_score=0, cache_result=False, **values,
+                values.pop("request", "reading by a window"), values.pop("source", "1girl"), cache_result=False, **values,
             )
         connection = dict(
             provider="OpenAI Compatible", endpoint="http://localhost/v1", model="fake", api_key="",
@@ -133,8 +132,7 @@ class PromptReviewFixTests(unittest.TestCase):
         if action == "Generate":
             source = connection.pop("source", "a girl reading")
             return api._generate(
-                request=connection.pop("request", ""), source_tags=source,
-                save_score=0, cache_result=False, **connection,
+                request=connection.pop("request", ""), source_tags=source, cache_result=False, **connection,
             )
         return api._expand_or_polish(
             source=connection.pop("source", "a girl reading"), action=action, **connection,
@@ -145,8 +143,8 @@ class PromptReviewFixTests(unittest.TestCase):
         source = "FIXED PROMPT (IMMUTABLE):\n1girl, blue_eyes, <lora:foxStyle:0.8>"
         self.assertTrue(math.isfinite(api._prompt_quality_score(
             source, "reading, by_window, sunlight", "Danbooru Tags", output_contract="delta")))
-        self.assertEqual(api._prompt_quality_score(
-            source, "reading, by_window, sunlight", "Danbooru Tags"), float("-inf"))
+        self.assertTrue(math.isfinite(api._prompt_quality_score(
+            source, "reading, by_window, sunlight", "Danbooru Tags")))
 
     def test_legacy_layered_contract_has_no_special_quality_admission(self):
         quality = quality_api()._prompt_quality_score
@@ -159,30 +157,32 @@ class PromptReviewFixTests(unittest.TestCase):
                     self.assertTrue(math.isfinite(quality(
                         "a girl reading", valid, preset, model, output_contract=contract)))
 
-    def test_weighted_alias_duplicates_are_rejected_for_all_contracts(self):
+    def test_duplicate_semantics_are_left_to_the_llm_for_all_contracts(self):
         for contract in ("complete", "layered", "delta"):
             with self.subTest(contract=contract):
-                self.assertEqual(quality_api()._prompt_quality_score(
+                self.assertTrue(math.isfinite(quality_api()._prompt_quality_score(
                     "", "(1girl:1.1), (sole_female:1.2)", "Danbooru Tags",
-                    output_contract=contract), float("-inf"))
+                    output_contract=contract)))
 
     def test_inline_generation_accepts_delta_and_keeps_zero_temperature(self):
-        api, calls = self.generation_api("reading, by_window, sunlight")
+        complete = "1girl, blue_eyes, <lora:foxStyle:0.8>, reading, by_window, sunlight"
+        api, calls = self.generation_api(complete)
         result, system, status = self.invoke(
             api, "Inline", source="1girl, blue_eyes, <lora:foxStyle:0.8>")
-        self.assertEqual(result, "reading, by_window, sunlight", status)
+        self.assertEqual(result, complete, status)
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][6], 0.0)
-        self.assertIn("return ONLY one concise English expansion", system)
-        self.assertIn("state its useful placement", system)
-        self.assertIn("scene geometry, scale, perspective", system)
+        self.assertIn("decide in this single generation which details or tags to retain, merge, rewrite or remove", system)
+        self.assertIn("State useful support and occlusion", system)
+        self.assertIn("Return one complete, directly usable English image prompt", system)
 
     def test_inline_retry_keeps_delta_contract_and_zero_temperature(self):
-        api, calls = self.generation_api(["reading; sunlight", "reading, sunlight"])
+        complete = "1girl, <lora:foxStyle:0.8>, reading, sunlight"
+        api, calls = self.generation_api(["reading; sunlight", complete])
         result, _system, status = self.invoke(api, "Inline", source="1girl, <lora:foxStyle:0.8>")
-        self.assertEqual(result, "reading, sunlight", status)
+        self.assertEqual(result, complete, status)
         self.assertEqual([call[6] for call in calls], [0.0, 0.0])
-        self.assertIn("must not be repeated", calls[-1][4])
+        self.assertIn("decide in this single generation", calls[-1][4])
 
     def test_polish_uses_model_preset_and_shared_safety_fields(self):
         for model, preset, candidate in MODEL_OUTPUTS:
@@ -213,8 +213,6 @@ class PromptReviewFixTests(unittest.TestCase):
                     api, calls = self.generation_api(candidate)
                     namespace = api._expand_or_polish.__globals__
                     namespace["_static_prompt_reference"].return_value = ["UNRELATED_LEXICON_PROP"]
-                    namespace["_diversity_settings"].return_value.update(
-                        retry_limit=2, batch_temperature_floor=True)
                     result, status = self.invoke(
                         api, action, base_model=model,
                         batch_directive="CREATIVE_BATCH_MARKER: change the weather and props.",
@@ -227,8 +225,8 @@ class PromptReviewFixTests(unittest.TestCase):
                         namespace[name].assert_not_called()
                     api.similarity.assert_not_called()
                     invocation = namespace["_run_llm_generation"].call_args.args
-                    self.assertFalse(invocation[15])
-                    self.assertEqual(invocation[16], 0)
+                    self.assertEqual(len(invocation), 15)
+                    self.assertTrue(invocation[14])
                     for marker in ("UNRELATED_LEXICON_PROP", "EXCLUDED_PROP", "CREATIVE_BATCH_MARKER",
                                    "PREVIOUS_OUTPUT_MARKER", "<static_tag_lexicon purpose=",
                                    "<batch_generation_directive purpose="):
@@ -277,7 +275,7 @@ class PromptReviewFixTests(unittest.TestCase):
             api, "Expand", batch_directive="CREATIVE_BATCH_MARKER", previous_outputs=previous)
         self.assertEqual(result, "1girl, reading, by_window", status)
         namespace["_static_prompt_reference"].assert_not_called()
-        self.assertIsNone(namespace["_run_llm_generation"].call_args.args[15])
+        self.assertEqual(len(namespace["_run_llm_generation"].call_args.args), 15)
         for marker in ("CREATIVE_BATCH_MARKER",):
             self.assertIn(marker, calls[0][4])
 
@@ -307,24 +305,6 @@ class PromptReviewFixTests(unittest.TestCase):
                 result = self.invoke(api, action)
                 self.assertEqual(result[0], "1girl, reading", result[-1])
                 self.assertEqual([call[6] for call in calls], [0.0])
-
-    def test_batch_temperature_floor_requires_explicit_opt_in_and_never_applies_to_edits(self):
-        for action in ("Generate", "Inline", "Convert", "Polish", "Expand"):
-            for preserve in (False, True):
-                for floor in (False, True):
-                    with self.subTest(action=action, preserve=preserve, floor=floor):
-                        api, calls = self.generation_api("1girl, reading")
-                        namespace = api._generate.__globals__
-                        namespace["_diversity_settings"].return_value["batch_temperature_floor"] = floor
-                        changes = {} if action == "Inline" else dict(
-                            batch_directive="Vary the scene.", preserve_inference_settings=preserve)
-                        result = self.invoke(api, action, **changes)
-                        self.assertEqual(result[0], "1girl, reading", result[-1])
-                        applies_floor = floor and (
-                            action == "Generate" or (action == "Expand" and not preserve)
-                        )
-                        expected = 0.8 if applies_floor else 0.0
-                        self.assertEqual(calls[0][6], expected)
 
     def test_long_instruction_returns_status_without_calling_provider(self):
         for action in ("Generate", "Convert", "Polish", "Expand"):
@@ -372,19 +352,12 @@ class PromptReviewFixTests(unittest.TestCase):
                     self.assertEqual(result[0], "", result[-1])
                     self.assertEqual(len(calls), 2)
 
-    def test_multiline_and_missing_technical_tokens_still_fail(self):
-        cases = (
-            ("FIXED PROMPT (IMMUTABLE):\n<lora:foxStyle:0.8>", "reading, sunlight"),
-            ("a girl reading", "reading\nsunlight"),
-            ("a girl reading", "reading\rsunlight"),
-        )
+    def test_multiline_output_is_rejected_by_shared_finalizer(self):
         for action in ("Generate", "Convert", "Polish", "Expand"):
-            for source, candidate in cases:
-                with self.subTest(action=action, candidate=candidate):
-                    api, calls = self.generation_api(candidate)
-                    result = self.invoke(api, action, source=source)
-                    self.assertEqual(result[0], "", result[-1])
-                    self.assertEqual(len(calls), 2)
+            api, calls = self.generation_api("reading\nsunlight")
+            result = self.invoke(api, action, source="a girl reading")
+            self.assertEqual(result[0], "", result[-1])
+            self.assertEqual(len(calls), 2)
 
     def test_legacy_contract_keeps_tag_cleanup_and_technical_tokens(self):
         for preset in ("Danbooru Tags", "NoobAI Tags", "Anima Tags"):
@@ -408,7 +381,7 @@ class PromptReviewFixTests(unittest.TestCase):
     def test_shared_finalizer_safety_conflicts_and_regional_format_are_unchanged(self):
         for contract in ("complete", "layered"):
             api, _calls = self.generation_api("")
-            for candidate in ("Let me explain.", "daylight, midnight", "indoors, outdoors", "nude"):
+            for candidate in ("Let me explain.", "nude"):
                 with self.subTest(contract=contract, candidate=candidate), self.assertRaises(ValueError):
                     api._finalize_generated_prompt(
                         candidate, "Natural Language", "SFW", output_contract=contract)
@@ -421,21 +394,14 @@ class PromptReviewFixTests(unittest.TestCase):
                 region_count=2, output_contract=contract), "wrapped")
             wrapper.assert_called_once_with("A girl reads.", "Regional JSON", 2)
 
-    def test_complete_contracts_preserve_fixed_technical_tokens(self):
+    def test_technical_token_integrity_is_checked_by_generation_kernel(self):
         source = "FIXED PROMPT (IMMUTABLE):\nTriggerABC, <lora:MyStyleXL:0.8>"
         quality = quality_api()._prompt_quality_score
-        for contract in ("complete", "layered"):
-            for model, preset, candidate in MODEL_OUTPUTS:
-                with self.subTest(contract=contract, model=model):
-                    self.assertEqual(quality(source, candidate, preset, model,
-                                             output_contract=contract), float("-inf"))
-                    self.assertTrue(math.isfinite(quality(
-                        source, candidate + ", TriggerABC, <lora:MyStyleXL:0.8>", preset, model,
-                        output_contract=contract)))
+        self.assertTrue(math.isfinite(quality(source, "A girl reads.", "Natural Language")))
 
     def test_polish_rejects_meta_output_unsafe_content_and_conflicts(self):
         for model, _preset, _candidate in MODEL_OUTPUTS:
-            for candidate in ("Let me explain.\nA girl reads.", "nude", "daylight, midnight", "indoors, outdoors"):
+            for candidate in ("Let me explain.\nA girl reads.", "nude"):
                 with self.subTest(model=model, candidate=candidate):
                     api, _calls = self.generation_api(candidate)
                     result, _status = self.invoke(api, "Polish", base_model=model)

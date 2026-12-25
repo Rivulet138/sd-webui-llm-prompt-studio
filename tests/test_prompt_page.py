@@ -18,8 +18,6 @@ CONSTANTS = (
     "_DIVERSITY_SETTINGS_KEY",
     "_DIVERSITY_SETTINGS_DEFAULTS",
     "_DIVERSITY_CONTROL_KEYS",
-    "_MAX_CONTENT_SIMILARITY",
-    "_MAX_DIVERSITY_RETRIES",
     "_PROMPT_RULE_SETTINGS_KEY",
     "_PROMPT_RULE_DEFAULTS",
     "_PROMPT_RULE_CHOICES",
@@ -142,20 +140,18 @@ class PromptPageTests(unittest.TestCase):
 
     # -- diversity controls -------------------------------------------------
     def test_save_clamps_out_of_range_values(self):
-        message = self.api._save_diversity_settings("yes", 99, "many")
+        message = self.api._save_diversity_settings("yes", 99)
         self.assertIn("已保存", message)
         stored = self.db.get_setting(self.api._DIVERSITY_SETTINGS_KEY, {})
         self.assertEqual(stored, {
             "recipe_enabled": True,
             "recipe_dimensions": 6,
-            "batch_temperature_floor": False,
         })
 
     def test_save_reports_the_effective_values(self):
-        message = self.api._save_diversity_settings(True, 4, True)
+        message = self.api._save_diversity_settings(True, 4)
         self.assertIn("配方开", message)
         self.assertIn("维度 4", message)
-        self.assertIn("温度下限开", message)
 
     def test_reset_writes_defaults_in_control_order(self):
         result = self.api._reset_diversity_settings()

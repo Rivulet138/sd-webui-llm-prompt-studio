@@ -11,7 +11,7 @@ from test_queue_regressions import ROOT, StudioDB, ui_functions
 SOURCE = (ROOT / "scripts/prompt_studio_ui.py").read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
 UI = next(node for node in TREE.body if isinstance(node, ast.FunctionDef) and node.name == "on_ui_tabs")
-KEYS = ("recipe_enabled", "recipe_dimensions", "batch_temperature_floor")
+KEYS = ("recipe_enabled", "recipe_dimensions")
 CONTROLS = ["diversity_" + key for key in KEYS]
 
 
@@ -74,7 +74,7 @@ class DiversityUiContractTests(unittest.TestCase):
                 DB=StudioDB(Path(directory) / "settings.db"), _safe_error=str,
             )
             self.assertEqual(api._DIVERSITY_CONTROL_KEYS, KEYS)
-            values = (True, 4, True)
+            values = (True, 4)
             self.assertIn("已保存", api._save_diversity_settings(*values))
             self.assertEqual(api._load_diversity_controls(), values)
             *defaults, message = api._reset_diversity_settings()

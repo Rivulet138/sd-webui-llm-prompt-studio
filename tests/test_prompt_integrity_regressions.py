@@ -24,8 +24,7 @@ from test_queue_regressions import ui_functions
 def ui_api(**overrides):
     """Load the real UI boundary functions without importing Gradio or databases."""
     names = {"_coerce_bool", "_finalize_generated_prompt", "_prompt_quality_score",
-             "_immutable_technical_tokens", "_strip_immutable_technical_tokens",
-             "_restore_immutable_technical_tokens", "_run_llm_generation", "_expand_or_polish", "_compose_fixed_prompt",
+             "_immutable_technical_tokens", "_run_llm_generation", "_expand_or_polish",
              "_uses_llm_fixed_prompt_decision", "_processed_kind_for_preset"}
     namespace = dict(
         re=re, LOGGER=logging.getLogger(__name__), CandidateQualityError=CandidateQualityError,
@@ -38,8 +37,7 @@ def ui_api(**overrides):
         _run_llm_generation_impl=run_llm_generation,
         CREDENTIALS=SimpleNamespace(resolve=lambda *args: ""),
         call_llm=Mock(), build_user_message=build_user_message,
-        _worst_content_similarity=lambda *args: 0.0,
-        _MAX_CONTENT_SIMILARITY=0.82, _MAX_RESPONSE_RETRIES=1,
+        _MAX_RESPONSE_RETRIES=1,
         _canonical_action=lambda value: value,
         _canonical_provider=lambda value: value,
         _resolve_preset_model=lambda preset, model: (preset, model),
@@ -87,8 +85,7 @@ class LoaderIntegrityTests(unittest.TestCase):
         api = ui_api()
         tokens = api._immutable_technical_tokens(source)
         self.assertEqual(tokens, ["<lora:Style:1>", "<lora:style:1>"])
-        self.assertEqual(api._restore_immutable_technical_tokens("A girl.", tokens),
-                         "A girl., <lora:Style:1>, <lora:style:1>")
+        self.assertEqual(tokens, ["<lora:Style:1>", "<lora:style:1>"])
 
     def test_case_distinct_loaders_pass_real_quality_and_finalizer(self):
         api = ui_api()
@@ -101,14 +98,6 @@ class LoaderIntegrityTests(unittest.TestCase):
         )
         self.assertEqual(result[0], source)
         self.assertEqual(len(calls), 1)
-
-    def test_adjacent_loaders_preserve_literal_boundaries(self):
-        api = ui_api()
-        source = "portrait<lora:Style:1><lora:style:1>smiling"
-        tokens = api._immutable_technical_tokens(source)
-        self.assertEqual(prompt_constraint_violations(source, source), [])
-        self.assertEqual(api._strip_immutable_technical_tokens(source, tokens), "portrait  smiling")
-        self.assertEqual(api._restore_immutable_technical_tokens(source, tokens), source)
 
     def test_loader_type_spelling_is_preserved(self):
         api = ui_api()
@@ -241,19 +230,15 @@ class NaturalConversionIntegrityTests(unittest.TestCase):
         self.assertEqual(result[0], polished)
         self.assertEqual(len(calls), 2)
 
-    def test_ui_token_helpers_keep_ordinary_booru_in_conversion_input(self):
+    def test_missing_protected_technical_token_fails_shared_validation(self):
         api = ui_api()
-        source = "1girl, blue_eyes, long_hair, <lora:My_Style:0.8>"
-        tokens = api._immutable_technical_tokens(source)
-        self.assertEqual(tokens, ["<lora:My_Style:0.8>"])
-        semantic = api._strip_immutable_technical_tokens(source, tokens)
-        self.assertEqual(semantic, "1girl, blue_eyes, long_hair")
-        converted = api._restore_immutable_technical_tokens("A girl with long hair and blue eyes.", tokens)
-        self.assertEqual(api._immutable_technical_tokens(converted), tokens)
-        self.assertNotIn("blue_eyes", converted)
+        source = "FIXED PROMPT (IMMUTABLE):\n1girl, <lora:Style:1>"
+        with self.assertRaises(CandidateQualityError):
+            generate(
+                source, ["A girl reads.", "A girl reads.", "A girl reads."], lambda raw: raw,
+                protected_tokens=api._immutable_technical_tokens(source),
+            )
 
-
-class UiGenerationIntegrityTests(unittest.TestCase):
     def transform(self, responses, requirements="", action="ConvertThenPolish"):
         provider = Mock(side_effect=responses)
         api = ui_api(call_llm=provider)
@@ -317,7 +302,8 @@ class UiGenerationIntegrityTests(unittest.TestCase):
             {"retry_count": 0}, 0.5, 10, 200, False,
             candidate_quality=lambda original, raw: api._prompt_quality_score(
                 original, raw, "Danbooru Tags", output_contract="delta"),
-            user_requirements="Keep trigger word fox_maid unchanged.",
+            user_requirements="",
+            protected_tokens=[],
         )
         self.assertEqual(result[0], "smiling")
         self.assertEqual(provider.call_count, 1)
@@ -332,7 +318,7 @@ class NaturalFixedPromptDecisionTests(unittest.TestCase):
             }.get(preset, "tags"),
         )
         self.assertTrue(api._uses_llm_fixed_prompt_decision("Krea 2 Natural", "A girl with blue eyes."))
-        self.assertFalse(api._uses_llm_fixed_prompt_decision("Danbooru Tags", "1girl, blue_eyes"))
+        self.assertTrue(api._uses_llm_fixed_prompt_decision("Danbooru Tags", "1girl, blue_eyes"))
         self.assertFalse(api._uses_llm_fixed_prompt_decision("Krea 2 Natural", ""))
 
     def test_natural_inline_generation_sends_fixed_prompt_to_llm_as_source_context(self):
@@ -341,7 +327,6 @@ class NaturalFixedPromptDecisionTests(unittest.TestCase):
         ))
         api = ui_functions(
             "_inline_generate", "_immutable_technical_tokens",
-            "_restore_immutable_technical_tokens",
             _generate=generate,
             PRESETS=PRESETS,
             _workflow_settings=lambda: {
@@ -365,14 +350,14 @@ class NaturalFixedPromptDecisionTests(unittest.TestCase):
             system_override="", base_model="Krea 2", safety="SFW",
             nsfw_injection="", user_instruction="", remove_bad=False,
             remove_terms="", shuffle=False, spaces=False, max_tags=0,
-            structured_mode="Plain Prompt", region_count=1, save_score=0,
+            structured_mode="Plain Prompt",
             cache_result=False,
         )
         source = generate.call_args.args[1]
         self.assertIn("FIXED PROMPT (SOURCE CONTEXT):\nThe girl has blue eyes.", source)
         self.assertIn("INLINE VARIATION REQUEST:\nread beside a window", source)
         self.assertFalse(generate.call_args.kwargs["inline_delta"])
-        self.assertIn("Return one complete, directly usable English image prompt", generate.call_args.args[29])
+        self.assertIn("Return one complete, directly usable English image prompt", generate.call_args.args[25])
 
 
 

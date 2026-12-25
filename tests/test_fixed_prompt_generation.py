@@ -19,7 +19,7 @@ class FixedPromptGenerationTests(unittest.TestCase):
         self.namespace["regional_format"] = regional_format
         self.fixed = "  (blue_eyes:1.35), <lora:foxStyle:0.80>, 1girl\n  "
         self.delta = "reading, by_window, sunlight"
-        self.batch.generate.return_value = (self.delta, "system", "完成")
+        self.batch.generate.return_value = (self.expected(), "system", "完成")
         self.options = {
             **self.batch.options, "preset": "Danbooru Tags",
             "base_model": "Auto / checkpoint default", "base_prompt": self.fixed,
@@ -36,17 +36,18 @@ class FixedPromptGenerationTests(unittest.TestCase):
         self.assertEqual(outputs[-1][6]["value"][0][2], self.expected())
         self.assertEqual(self.batch.raw_db.list_prompts()[0]["prompt"], self.expected())
         call = self.batch.generate.call_args
-        self.assertIn("FIXED PROMPT (IMMUTABLE):\n" + self.fixed, call.args[0])
+        self.assertIn("FIXED PROMPT (SOURCE CONTEXT):\n" + self.fixed, call.args[0])
         self.assertIn("INLINE VARIATION REQUEST:", call.args[0])
-        self.assertTrue(call.kwargs["inline_delta"])
+        self.assertFalse(call.kwargs["inline_delta"])
         self.assertEqual(call.args[21], "Plain Prompt")
 
-    def test_model_echo_of_fixed_tags_is_removed_before_composition(self):
+    def test_model_response_is_composed_without_code_level_overlap_removal(self):
         echoed = self.fixed + ", " + self.delta
         self.batch.generate.return_value = (echoed, "system", "完成")
         outputs = self.generate()
-        self.assertEqual(outputs[-1][6]["value"][0][2], self.expected())
-        self.assertEqual(self.batch.raw_db.list_prompts()[0]["prompt"], self.expected())
+        expected = self.fixed + ", " + self.delta
+        self.assertEqual(outputs[-1][6]["value"][0][2], expected)
+        self.assertEqual(self.batch.raw_db.list_prompts()[0]["prompt"], expected)
 
     def test_natural_model_result_is_used_as_the_complete_prompt(self):
         fixed = "A girl reading beside a window."
@@ -55,11 +56,11 @@ class FixedPromptGenerationTests(unittest.TestCase):
         outputs = self.generate(preset="Krea 2 Natural", base_prompt=fixed)
         self.assertEqual(outputs[-1][6]["value"][0][2], fixed + " " + delta)
 
-    def test_weighted_fixed_tag_alias_is_removed_before_composition(self):
+    def test_weighted_fixed_tag_alias_is_left_for_the_llm_to_resolve(self):
         fixed = "(blue_eyes:1.35), 1girl"
         self.batch.generate.return_value = ("blue_eyes, 1girl, smiling", "system", "完成")
         outputs = self.generate(base_prompt=fixed)
-        self.assertEqual(outputs[-1][6]["value"][0][2], fixed + ", smiling")
+        self.assertEqual(outputs[-1][6]["value"][0][2], "blue_eyes, 1girl, smiling")
 
     def test_result_library_receives_same_combined_prompt(self):
         outputs = self.generate(destination="processed_cache")
@@ -98,11 +99,13 @@ class FixedPromptGenerationTests(unittest.TestCase):
         self.assertEqual(self.batch.raw_db.count_prompts(), 2)
 
     def test_disabled_lock_allows_full_generation(self):
+        self.batch.generate.return_value = (self.delta, "system", "完成")
         outputs = self.generate(lock_known=False)
         self.assertEqual(outputs[-1][6]["value"][0][2], self.delta)
         self.assertFalse(self.batch.generate.call_args.kwargs.get("inline_delta", False))
 
     def test_blank_fixed_prompt_uses_full_generation(self):
+        self.batch.generate.return_value = (self.delta, "system", "完成")
         outputs = self.generate(base_prompt=" \n ")
         self.assertEqual(outputs[-1][6]["value"][0][2], self.delta)
         self.assertFalse(self.batch.generate.call_args.kwargs.get("inline_delta", False))
@@ -129,7 +132,8 @@ class FixedPromptGenerationTests(unittest.TestCase):
         self.assertEqual(histories, [])
 
     def test_real_postprocessing_changes_only_supplement(self):
-        api, calls = review_tests.PromptReviewFixTests().generation_api(self.delta)
+        api, calls = review_tests.PromptReviewFixTests().generation_api(
+            "blue_eyes, watermark, <lora:foxStyle:0.80>, reading")
         api._generate.__globals__["_BATCH_CONTEXT"] = self.namespace["_BATCH_CONTEXT"]
         self.namespace["_generate"] = api._generate
         fixed = "  (blue_eyes:1.350), watermark, <lora:foxStyle:0.80>  "
@@ -138,8 +142,7 @@ class FixedPromptGenerationTests(unittest.TestCase):
             shuffle=True, spaces=True, max_tags=1,
         )
         result = outputs[-1][6]["value"][0][2]
-        self.assertTrue(result.startswith(fixed + ", "), outputs[-1][0])
-        self.assertEqual(len(result[len(fixed) + 2:].split(",")), 1)
+        self.assertEqual(result, "<lora:foxStyle:0.80>, reading")
         self.assertEqual(self.batch.raw_db.list_prompts()[0]["prompt"], result)
         self.assertEqual(len(calls), 1)
 
@@ -150,7 +153,7 @@ class FixedPromptGenerationTests(unittest.TestCase):
         self.assertEqual(issues[0]["base_prompt"], self.fixed)
         self.assertTrue(issues[0]["lock_known"])
         self.assertEqual(issues[0]["destination"], "processed_cache")
-        self.batch.generate.return_value = (self.delta, "system", "完成")
+        self.batch.generate.return_value = (self.expected(), "system", "完成")
         api = ui_functions(
             "_retry_batch_issues", "_batch_issue_key",
             _batch_generate=self.batch.api._batch_generate,
@@ -186,7 +189,7 @@ class FixedPromptGenerationTests(unittest.TestCase):
                 {"request": " \n\t "}, {"direct_prompt": True}, [], set(), threading.Event())
 
     def test_direct_enqueue_preserves_markdown_header_and_whitespace_through_database(self):
-        workflow = {**self.options, "save_score": 0}
+        workflow = dict(self.options)
         api = ui_functions(
             "_coerce_bool", "_enqueue_server_queue", "_server_queue_prepare_prompt",
             DB=self.batch.raw_db,

@@ -34,15 +34,15 @@ def ui_functions(*names, constants=(), **context):
     """
     tree = ast.parse((ROOT / "scripts/prompt_studio_ui.py").read_text(encoding="utf-8"))
     wanted_constants = set(constants) | {
-        "INLINE_DELTA_DIRECTIVE", "INLINE_FIXED_PROMPT_DIRECTIVE", "_COMPLETE_PROMPT_CONTRACT", "_RUNTIME_PROMPTS",
+        "INLINE_PROMPT_DECISION_DIRECTIVE", "INLINE_PROMPT_DECISION_DIRECTIVE", "_COMPLETE_PROMPT_CONTRACT", "_RUNTIME_PROMPTS",
     }
     selected = []
     requested_names = set(names)
     if "_api_inline_generate" in requested_names or "_batch_generate" in requested_names:
-        requested_names.update({"_template_preserves_fixed_prompt", "_compose_fixed_prompt",
+        requested_names.update({"_template_preserves_fixed_prompt",
                                 "_uses_llm_fixed_prompt_decision", "_processed_kind_for_preset"})
     if "_inline_generate" in requested_names:
-        requested_names.update({"_compose_fixed_prompt", "_uses_llm_fixed_prompt_decision",
+        requested_names.update({"_uses_llm_fixed_prompt_decision",
                                 "_processed_kind_for_preset"})
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in requested_names:
@@ -293,7 +293,7 @@ class InputBoundaryTests(unittest.TestCase):
 
     def test_direct_false_does_not_reject_nongeneration_queue(self):
         workflow = dict(preset="Danbooru Tags", base_model="Auto", safety="SFW", system_override="", nsfw_injection="", user_instruction="",
-                        remove_bad=True, remove_terms="", shuffle=False, spaces=False, max_tags=0, structured_mode="Plain Prompt", region_count=1, save_score=0)
+                        remove_bad=True, remove_terms="", shuffle=False, spaces=False, max_tags=0, structured_mode="Plain Prompt", region_count=1,)
         connection = dict(temperature=1, timeout=90, max_tokens=8096, send_temperature=True, provider="OpenAI Compatible", endpoint="", model="")
         db = Mock()
         db.enqueue_server_queue.return_value = 1
@@ -309,7 +309,7 @@ class InputBoundaryTests(unittest.TestCase):
 
     def test_nested_queue_target_cannot_override_validated_target(self):
         workflow = dict(preset="Danbooru Tags", base_model="Auto", safety="SFW", system_override="", nsfw_injection="", user_instruction="",
-                        remove_bad=True, remove_terms="", shuffle=False, spaces=False, max_tags=0, structured_mode="Plain Prompt", region_count=1, save_score=0)
+                        remove_bad=True, remove_terms="", shuffle=False, spaces=False, max_tags=0, structured_mode="Plain Prompt", region_count=1,)
         connection = dict(temperature=1, timeout=90, max_tokens=8096, send_temperature=True, provider="OpenAI Compatible", endpoint="", model="")
         db = Mock()
         db.enqueue_server_queue.return_value = 1
@@ -346,7 +346,7 @@ class InputBoundaryTests(unittest.TestCase):
             build_operation_instruction=lambda *_args: "operation",
             build_system_prompt=lambda *_args, **_kwargs: "system",
             _connection_settings=lambda *_args: {},
-            _diversity_settings=lambda: {"retry_limit": 0, "similarity_threshold": 0.82},
+            _diversity_settings=lambda: {},
             _run_llm_generation=lambda *_args, **_kwargs: ("usable prompt", "system", 0),
             _remember_diverse_output=Mock(),
             _safe_error=str, LLMRequestError=RuntimeError,
@@ -357,14 +357,14 @@ class InputBoundaryTests(unittest.TestCase):
             provider="OpenAI Compatible", endpoint="", model="fake", api_key="",
             temperature=1.0, timeout=90, max_tokens=8096, send_temperature=True,
             remove_bad=True, remove_terms="", shuffle=False, spaces=False, max_tags=0,
-            structured_mode="Plain Prompt", region_count=1, save_score=0, cache_result=True,
+            structured_mode="Plain Prompt", region_count=1, cache_result=True,
         )
         self.assertEqual(result, "usable prompt")
         self.assertIn("缓存未写入", status)
 
     def test_failed_enqueue_does_not_leak_cancel_event_or_start_worker(self):
         workflow = dict(preset="Danbooru Tags", base_model="Auto", safety="SFW", system_override="", nsfw_injection="", user_instruction="",
-                        remove_bad=True, remove_terms="", shuffle=False, spaces=False, max_tags=0, structured_mode="Plain Prompt", region_count=1, save_score=0)
+                        remove_bad=True, remove_terms="", shuffle=False, spaces=False, max_tags=0, structured_mode="Plain Prompt", region_count=1,)
         connection = dict(temperature=1, timeout=90, max_tokens=0, send_temperature=True, provider="OpenAI Compatible", endpoint="", model="")
         db, worker = Mock(), Mock()
         db.enqueue_server_queue.side_effect = ValueError("queue full")
@@ -556,7 +556,7 @@ class ServerQueueSettingsTests(unittest.TestCase):
         )
         config = {
             "temperature": "not-a-number", "timeout": "invalid", "max_tokens": 0,
-            "max_tags": "bad", "region_count": "bad", "save_score": "NaN",
+            "max_tags": "bad", "region_count": "bad",
             "retry_count": "bad", "thinking_budget": "bad",
             "top_p": "invalid", "top_k": "invalid",
         }
