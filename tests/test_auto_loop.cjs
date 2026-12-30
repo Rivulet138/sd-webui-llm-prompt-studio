@@ -101,6 +101,7 @@ class Control {
             const tag = item.match(/^[a-z]+/i)?.[0];
             return (!tag || tag.toUpperCase() === this.tagName)
                 && (!item.startsWith(".") || (this.className || "").split(" ").includes(item.slice(1)))
+                && (!item.includes('[id^="html-"]') || this.id?.startsWith("html-"))
                 && (!item.includes('[type="') || item.includes('[type="' + this.type + '"]'))
                 && (!item.includes(":checked") || this.checked)
                 && (!item.includes('[role="') || item.includes('[role="' + this.role + '"]'));
@@ -123,7 +124,11 @@ class Control {
         if (this.type === "radio") this.parent.children.forEach(child => { child.checked = child === this; });
         if (this.type === "checkbox") this.checked = !this.checked;
         this.dispatchEvent({ type: "click", bubbles: true, isTrusted, preventDefault() {}, stopImmediatePropagation() {} });
-        if (this.type === "radio" || this.type === "checkbox") this.dispatchEvent({ type: "change", bubbles: true, isTrusted });
+        if (this.type === "radio" || this.type === "checkbox") {
+            // The browser emits trusted activation events even for element.click().
+            this.dispatchEvent({ type: "input", bubbles: true, isTrusted: true });
+            this.dispatchEvent({ type: "change", bubbles: true, isTrusted: true });
+        }
     }
 }
 
@@ -139,24 +144,19 @@ function cacheForm(h, slot = "txt2img", dropdown = false) {
     controls.source.checked = true;
     add("cache_enabled", [new Control("INPUT", "", "checkbox")]);
     if (dropdown) {
-        const field = new Control("INPUT", "");
+        const field = new Control("INPUT", "追加到后面");
         field.role = "combobox";
         const host = add("write_mode", [field]);
-        const selected = new Control("SPAN");
-        selected.className = "single-select";
-        selected.textContent = "追加到后面";
-        host.append(selected);
-        controls.selectedMode = selected;
-        field.addEventListener("click", () => {
+        field.focus = () => {
             if (host.querySelector('[role="option"]')) return;
             ["追加到后面", "追加到前面", "替换当前 Prompt", "插入到标记位置"].forEach(text => {
                 const option = new Control("LI");
                 option.role = "option";
                 option.textContent = text;
-                option.addEventListener("mousedown", () => { selected.textContent = text; field.dispatchEvent({ type: "change", bubbles: true }); });
+                option.addEventListener("mousedown", () => { field.value = text; });
                 host.append(option);
             });
-        });
+        };
     } else {
         const select = new Control("SELECT", "append_end");
         select.append(...["append_end", "append_start", "replace", "marker"].map(value => new Control("OPTION", value)));
@@ -318,6 +318,35 @@ test("readTxt2imgSettings reads current scheduler, styles, and Hires controls", 
     assert.equal(settings.hr_negative_prompt, "blurry");
 });
 
+test("queue settings preserve literal prompt text and configured values for unmounted controls", () => {
+    const h = harness();
+    h.window.gradio_config = {
+        components: [
+            ["txt2img_steps", 28],
+            ["txt2img_width", 1152],
+            ["txt2img_hr-checkbox", true],
+            ["txt2img_hr_upscaler", "Latent"],
+            ["hr_vae_te", ["Use same choices"]],
+            ["hires_prompt", "unset on screen"],
+        ].map(([elem_id, value]) => ({ props: { elem_id, value } })),
+    };
+    valueControl(h, "txt2img_neg_prompt", "追加");
+    valueControl(h, "txt2img_width", "832");
+    valueControl(h, "txt2img_seed", "");
+    valueControl(h, "hires_prompt", "");
+    valueControl(h, "hires_neg_prompt", "  覆盖  ");
+    const settings = JSON.parse(h.window.llmPromptStudioAutoLoop.readTxt2imgSettings());
+    assert.equal(settings.negative_prompt, "追加");
+    assert.equal(settings.steps, 28);
+    assert.equal(settings.width, 832);
+    assert.equal(settings.seed, -1);
+    assert.equal(settings.enable_hr, true);
+    assert.equal(settings.hr_upscaler, "Latent");
+    assert.deepEqual(settings.hr_additional_modules, ["Use same choices"]);
+    assert.equal(settings.hr_prompt, "");
+    assert.equal(settings.hr_negative_prompt, "  覆盖  ");
+});
+
 const snapshot = (config = {}, cursors = {}) => ({
     config: { source: "cache", cache_enabled: true, write_mode: "marker", marker: "<cache>", ...config },
     cursors: { cache: 41, processed_cache: 17, ...cursors },
@@ -335,7 +364,7 @@ test("native config restores actual controls after mount without saving or gener
     await h.test.restoreNativeCacheState("txt2img");
     assert.equal(form.sourceHost.children.find(item => item.checked).value, "cache");
     assert.equal(form.cache_enabled.checked, true);
-    assert.equal(form.selectedMode.textContent, "插入到标记位置");
+    assert.equal(form.write_mode.value, "插入到标记位置");
     assert.equal(form.marker.value, "<cache>");
     assert.equal(form.cache_cursor.value, "41");
     for (let i = 0; i < 5; i++) h.test.installNativeCacheState();
@@ -343,6 +372,7 @@ test("native config restores actual controls after mount without saving or gener
     assert.equal(calls.length, 1);
     assert.match(calls[0].url, /\/state\?slot=txt2img$/);
     assert.equal(h.nodes.get("txt2img_generate").clicks || 0, 0);
+    form.sourceHost.children[2].click(true);
     assert.equal(h.test.syncCacheCursor("txt2img", "processed_cache"), 17);
 });
 
@@ -373,6 +403,27 @@ test("late restoration preserves user edits and saves merged config only", async
     h.test.installNativeCacheState();
     await flush();
     assert.equal(saves.length, count);
+});
+
+test("programmatic radio and checkbox restoration never persists settings", async () => {
+    const saves = [];
+    const h = harness({ manualTimers: true, fetch: async (_url, options) => {
+        if (options.method === "POST") saves.push(JSON.parse(options.body));
+        const data = snapshot();
+        // JSON key order is immaterial to the settings returned by the server.
+        data.config = { marker: "<cache>", write_mode: "marker", cache_enabled: true, source: "cache" };
+        return response(data);
+    } });
+    const form = cacheForm(h);
+    h.test.installNativeCacheState();
+    await h.test.restoreNativeCacheState("txt2img");
+    await h.advanceTime(300);
+    assert.equal(form.sourceHost.children[1].checked, true);
+    assert.equal(form.cache_enabled.checked, true);
+    assert.deepEqual(saves, []);
+    form.sourceHost.children[2].click(true);
+    await h.advanceTime(300);
+    assert.equal(saves.at(-1).config.source, "processed_cache");
 });
 
 test("native prepare fetches durable progress and sends null unless cursor was manually edited", async () => {
@@ -744,6 +795,54 @@ test("prepare actual cursor stays visible when progress advanced after the state
     assert.equal(h.test.syncCacheCursor("txt2img", "cache"), 57);
 });
 
+test("prepare and submission keep showing the cursor for the currently selected source", async () => {
+    let finishPrepare;
+    const h = harness({ manualTimers: true, fetch: url => url.includes("/prepare")
+        ? new Promise(resolve => { finishPrepare = resolve; }) : Promise.resolve(response(snapshot())) });
+    const form = cacheForm(h);
+    h.test.installNativeCacheState();
+    await h.test.restoreNativeCacheState("txt2img");
+    const config = h.test.nativeCacheConfig("txt2img");
+    const run = h.test.startLinkedRun(config);
+    const pending = h.test.requestNativeCacheContext(config, run);
+    form.sourceHost.children[2].click(true);
+    assert.equal(form.cache_cursor.value, "17");
+    finishPrepare(response({
+        cache_state: snapshot(), token: "a".repeat(32), count: 1, after_id: 57, next_cursor: 58,
+    }));
+    await pending;
+    assert.equal(form.cache_cursor.value, "17");
+    assert.equal(h.test.syncCacheCursor("txt2img", "cache"), undefined, "a stale Gradio callback skips its output");
+    h.test.commitInlineCacheCursor(run);
+    assert.equal(form.cache_cursor.value, "17");
+    form.sourceHost.children[1].click(true);
+    assert.equal(form.cache_cursor.value, "58");
+});
+
+test("submission preserves a manual cursor edit made after prepare", async () => {
+    const h = harness({ fetch: async url => response(url.includes("/prepare")
+        ? { cache_state: snapshot(), token: "a".repeat(32), count: 1, after_id: 41, next_cursor: 42 } : snapshot()) });
+    const form = cacheForm(h);
+    h.test.installNativeCacheState();
+    await h.test.restoreNativeCacheState("txt2img");
+    const config = h.test.nativeCacheConfig("txt2img");
+    const run = h.test.startLinkedRun(config);
+    await h.test.requestNativeCacheContext(config, run);
+    form.cache_cursor.value = "65";
+    form.cache_cursor.dispatchEvent({ type: "input", bubbles: true, isTrusted: true });
+    h.test.commitInlineCacheCursor(run);
+    assert.equal(form.cache_cursor.value, "65");
+    assert.equal(h.test.syncCacheCursor("txt2img", "cache"), 65);
+});
+
+test("native cache settings keep marker text literal", async () => {
+    const h = harness({ fetch: async () => response(snapshot({ marker: "  覆盖  " })) });
+    cacheForm(h);
+    h.test.installNativeCacheState();
+    await h.test.restoreNativeCacheState("txt2img");
+    assert.equal(h.test.nativeCacheConfig("txt2img").marker, "  覆盖  ");
+});
+
 test("native status reports injection without waiting for image completion counts", async () => {
     const calls = [];
     const h = harness({ fetch: async url => {
@@ -881,7 +980,7 @@ test("trusted Gradio dropdown selection persists, including during async restora
     await h.advanceTime(0);
     await h.test.restoreNativeCacheState("txt2img");
     await h.advanceTime(300);
-    assert.equal(form.selectedMode.textContent, "替换当前 Prompt");
+    assert.equal(form.write_mode.value, "替换当前 Prompt");
     assert.equal(saves.at(-1).config.write_mode, "replace");
     const count = saves.length;
     for (let i = 0; i < 5; i++) h.test.installNativeCacheState();
@@ -940,7 +1039,9 @@ test("native completion or browser failure discards queued clicks without rollin
         assert.equal(activeRun.busy, false);
         assert.equal(form.cache_cursor.value, "99");
         assert.equal(JSON.parse(h.storage.get("llm_prompt_studio_cache_cursors_v1"))["txt2img:cache"], 99);
+        form.sourceHost.children[2].click(true);
         assert.equal(h.test.syncCacheCursor("txt2img", "processed_cache"), 17);
+        form.sourceHost.children[1].click(true);
         assert.equal(h.test.syncCacheCursor("txt2img", "cache"), 99,
             "switching cache sources must keep the committed cursor visible");
         assert.equal(calls.length, 1, "no completion acknowledgement or extra prepare");
@@ -1575,6 +1676,7 @@ test("prepare returns authoritative state without an additional state request", 
     await h.test.requestNativeCacheContext(config, run);
     assert.deepEqual(calls, ["/llm-prompt-studio/v1/native-cache/prepare"]);
     assert.equal(form.cache_cursor.value, "70");
+    form.sourceHost.children[2].click(true);
     assert.equal(h.test.syncCacheCursor("txt2img", "processed_cache"), 91);
 });
 
@@ -1645,6 +1747,23 @@ test("identical queue snapshots do not write DOM and replaced hosts still render
     assert.equal(writes, 4);
 });
 
+test("queue polling leaves the Gradio HTML shell intact for backend updates", () => {
+    const h = harness();
+    const content = new Control("DIV");
+    content.id = "html-queue-status";
+    const renderer = new Control("DIV").append(content);
+    renderer.className = "html-container";
+    const host = new Control("DIV").append(renderer);
+    Object.defineProperty(host, "innerHTML", { set() { assert.fail("destroyed the Gradio HTML shell"); } });
+    h.nodes.set("llm_prompt_studio_server_queue_status", host);
+    const snapshot = { status: "running" };
+    h.test.renderServerQueue(snapshot);
+    assert.equal(content.innerHTML, "running");
+    content.innerHTML = "cancelled by backend";
+    h.test.renderServerQueue({ status: "cancelled" });
+    assert.equal(content.innerHTML, "cancelled");
+});
+
 test("large queue views bound visible rows and show the active portion", () => {
     const h = harness();
     const jobs = Array.from({ length: 250 }, (_, i) => ({ position: i + 1, status: i < 200 ? "completed" : "pending", error: "" }));
@@ -1680,6 +1799,7 @@ test("late initial state cannot overwrite the cursor returned by prepare or user
     await initial;
     assert.equal(form.marker.value, "user marker");
     assert.equal(form.cache_cursor.value, "70");
+    form.sourceHost.children[2].click(true);
     assert.equal(h.test.syncCacheCursor("txt2img", "processed_cache"), 91);
     assert.equal(calls.length, 2, "initial GET and one prepare only");
 });
@@ -1754,7 +1874,7 @@ test("a field mounted during dropdown restoration is restored after the in-fligh
     const update = h.afterUiUpdateCallbacks[0];
     update();
     await flush();
-    assert.equal(form.selectedMode.textContent, "追加到后面", "dropdown is awaiting its render tick");
+    assert.equal(form.write_mode.value, "追加到后面", "dropdown is awaiting its render tick");
     h.nodes.set(sourceId, sourceHost);
     update();
     await h.advanceTime(0);

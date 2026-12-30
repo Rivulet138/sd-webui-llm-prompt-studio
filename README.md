@@ -33,16 +33,10 @@
 
 ## 安装
 
-在 Forge「扩展 → 从网址安装」中填写：
-
-```text
-https://github.com/Rivulet138/sd-webui-llm-prompt-studio.git
-```
-
-或在 Forge Neo 根目录运行：
+本分支面向使用 **Gradio 6.34.0** 的 Forge Neo。在 Forge Neo 根目录执行：
 
 ```powershell
-git -C extensions clone https://github.com/Rivulet138/sd-webui-llm-prompt-studio.git
+git -C extensions clone -b gradio-6.34 --single-branch https://github.com/Rivulet138/sd-webui-llm-prompt-studio.git
 ```
 
 安装后重启 Forge 并刷新浏览器。

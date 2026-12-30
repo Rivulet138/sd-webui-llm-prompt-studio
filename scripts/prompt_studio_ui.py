@@ -58,8 +58,6 @@ _NATIVE_CACHE_MARKER_START = "\u2063\u2062"
 _NATIVE_CACHE_MARKER_END = "\u2062\u2063"
 _NATIVE_CACHE_MARKER_ZERO = "\u200b"
 _NATIVE_CACHE_MARKER_ONE = "\u200c"
-_STYLE_PATH = Path(__file__).resolve().parents[1] / "style.css"
-UI_CSS = _STYLE_PATH.read_text(encoding="utf-8") if _STYLE_PATH.is_file() else ""
 
 
 def _coerce_bool(value, default: bool = False) -> bool:
@@ -1332,7 +1330,7 @@ def _filtered_cache_updates(query: str = "", output_mode: str = "全部", base_m
     )
 
 
-CACHE_EDIT_OPERATIONS = {"查找替换": "replace", "追加": "append", "前置": "prepend", "整体设为": "set"}
+CACHE_EDIT_CHOICES = [("查找替换", "replace"), ("追加", "append"), ("前置", "prepend"), ("整体设为", "set")]
 
 
 def _apply_cache_edit(operation, find, value, query, output_mode, base_model):
@@ -1342,10 +1340,10 @@ def _apply_cache_edit(operation, find, value, query, output_mode, base_model):
         records = [record for record in records if find in str(record.get("prompt") or "")]
     if not records:
         return "没有命中的记录。", gr.update(), gr.update()
-    if operation == "查找替换" and not find:
+    if operation == "replace" and not find:
         return "查找替换必须填写查找内容。", gr.update(), gr.update()
     try:
-        count = DB.edit_prompts(records, "prompt", CACHE_EDIT_OPERATIONS[operation], find, value)
+        count = DB.edit_prompts(records, "prompt", operation, find, str(value or ""))
     except ValueError as error:
         return str(error), gr.update(), gr.update()
     table, choices = _filtered_cache_updates(query, output_mode, base_model)
@@ -1899,23 +1897,11 @@ def _selected_values(selected_ids) -> list[str]:
     return [str(value).strip() for value in values if str(value).strip()]
 
 
-def _select_cache_row_from_view(page, query, output_mode, base_model, evt: gr.SelectData):
-    """Resolve a cache-row click without sending Dataframe state through Gradio."""
-    try:
-        page_number = max(1, int(page or 1))
-    except (TypeError, ValueError, OverflowError):
-        page_number = 1
-    visible = _cache_records(
-        query, output_mode, base_model,
-        limit=CACHE_PAGE_SIZE, offset=(page_number - 1) * CACHE_PAGE_SIZE,
-    )
-    index = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
-    try:
-        record_id = str(visible[int(index)]["id"])
-    except (TypeError, ValueError, IndexError, KeyError):
-        record_id = ""
-    loaded = _load_record(record_id)
-    return gr.update(value=[record_id] if record_id else []), *loaded
+def _select_cache_row_from_view(evt: gr.SelectData):
+    # Use the ID in the displayed row: a concurrent deletion or a changed
+    # filter can make the same row index refer to a different prompt.
+    loaded = _load_record(_table_row_id([evt.row_value], 0))
+    return gr.update(value=[loaded[0]] if loaded[0] else []), *loaded
 
 
 def _load_selected_record(selected_ids):
@@ -1993,7 +1979,8 @@ def _ranbooru_load(
     tag_output_mode, tag_base_model, natural_output_mode, natural_base_model,
 ):
     return load_ranbooru_cache(
-        database_path, content_mode, rating_filter, int(min_source_score or 0), int(source_limit or 0),
+        str(database_path or "").strip() or discover_ranbooru_cache(),
+        content_mode, rating_filter, int(min_source_score or 0), int(source_limit or 0),
         tag_output_mode, tag_base_model, natural_output_mode, natural_base_model,
     )
 
@@ -2004,18 +1991,20 @@ def _sync_ranbooru_link(
     query="", filter_output_mode="全部", filter_base_model="全部",
 ):
     try:
-        _save_ranbooru_link_settings(
-            database_path, content_mode, rating_filter, min_source_score, source_limit,
-            tag_output_mode, tag_base_model, natural_output_mode, natural_base_model,
-        )
         result = _ranbooru_load(
             database_path, content_mode, rating_filter, min_source_score, source_limit,
             tag_output_mode, tag_base_model, natural_output_mode, natural_base_model,
         )
         stats = DB.save_prompts_batch(result["records"], dedupe=True)
+        _save_ranbooru_link_settings(
+            result["path"], content_mode, rating_filter, min_source_score, source_limit,
+            tag_output_mode, tag_base_model, natural_output_mode, natural_base_model,
+        )
         cache_view = _cache_page_update(query, filter_output_mode, filter_base_model)
         message = f"导入完成 · 新增 {stats['inserted']} · 已有 {stats['duplicates']}。"
-        if result["stale_natural"]:
+        if result["truncated"]:
+            message += f" 本次读取 {result['loaded_sources']} / {result['total_sources']} 条来源记录。"
+        if content_mode != "tags" and result["stale_natural"]:
             message += f" 跳过失效自然语言缓存 {result['stale_natural']} 条。"
         return message, *cache_view
     except Exception as error:
@@ -3438,6 +3427,8 @@ def _normalize_png_batch_payload(payload):
 
 
 def _import_plugin_prompts(payload):
+    if not payload:
+        return "PNG Collector 暂无缓存，请先读取 PNG 或载入 JSON 批次。", gr.update(), gr.update()
     try:
         data = _normalize_png_batch_payload(payload)
         records = [{
@@ -4731,9 +4722,8 @@ def _processed_result_preview(selected_ids):
     return (record or {}).get("prompt", "")
 
 
-def _select_processed_result(rows, evt: gr.SelectData):
-    index = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
-    ident = _table_row_id(rows, int(index))
+def _select_processed_result(evt: gr.SelectData):
+    ident = _table_row_id([evt.row_value], 0)
     selected = [ident] if ident else []
     return gr.update(value=selected), _processed_result_preview(selected)
 
@@ -4767,16 +4757,20 @@ def _processed_result_manage(action, operation, find, value, selected_ids, query
     )
 
 
-def _processed_result_append(selected_ids, query="", scope="selected"):
+def _processed_result_append(selected_ids, query, scope, current):
     records = _processed_result_records(query)
     selected = {str(value) for value in _selected_values(selected_ids)}
     if scope != "filtered":
         if not selected:
-            return "", "请先选择处理结果。"
+            return gr.skip(), "请先选择处理结果。"
         records = [record for record in records if str(record["id"]) in selected]
     prompts = [str(record.get("prompt") or "").strip() for record in records]
     prompts = [prompt for prompt in prompts if prompt]
-    return "\n".join(prompts), (f"已准备 {len(prompts)} 条结果，等待追加到当前 Prompt。" if prompts else "没有可追加的处理结果。")
+    if not prompts:
+        return gr.skip(), "没有可追加的处理结果。"
+    existing = str(current or "")
+    separator = "" if not existing or existing.endswith("\n") else "\n"
+    return existing + separator + "\n".join(prompts), f"已追加 {len(prompts)} 条处理结果。"
 
 
 def _processed_result_enqueue(selected_ids, query="", queue_ids=None, generation_settings=None, scope="selected"):
@@ -5256,7 +5250,7 @@ def _create_inline_cache_panel(slot, prompt_target, queue_controls, refresh_trig
         with gr.Column(visible=False) as result_panel:
             result_page = gr.Number(label="结果页码（50 条/页）", value=1, minimum=1, precision=0, elem_id=f"{prefix}_result_page")
             results = gr.Dataframe(headers=["序号", "ID", "处理结果"], datatype=["number", "number", "str"],
-                                   type="array", interactive=False, wrap=False, height=260, visible=False,
+                                   type="array", interactive=False, wrap=False, max_height=260, visible=False,
                                    column_widths=[80, 100, 600],
                                    elem_id=f"{prefix}_results", elem_classes=["lps-table", "lps-cache-table", "lps-result-table"])
             result = gr.Textbox(label="当前结果", lines=5, max_lines=24, elem_id=f"{prefix}_result")
@@ -6079,7 +6073,7 @@ def on_ui_tabs():
     initial_cache_count = DB.count_prompts()
     initial_processed_records = []
     initial_processed_count = RESULT_DB.count_prompts()
-    with gr.Blocks(analytics_enabled=False, css=UI_CSS, elem_id="llm_prompt_studio", elem_classes=["lps-app-shell"]) as ui:
+    with gr.Blocks(analytics_enabled=False, elem_id="llm_prompt_studio", elem_classes=["lps-app-shell"]) as ui:
         gr.Markdown("## LLM 提示词工作室", elem_classes=["lps-heading", "lps-brand-heading"])
         system_prompt_profiles = gr.State(_system_prompt_profile_snapshot(workflow))
         processed_result_queue_ids = gr.State([])
@@ -6208,7 +6202,7 @@ def on_ui_tabs():
                     with gr.Row():
                         server_queue_refresh = gr.Button("刷新进度", elem_id="llm_prompt_studio_server_queue_refresh")
                         server_queue_cancel = gr.Button("取消待生图任务", variant="stop", elem_id="llm_prompt_studio_server_queue_cancel")
-                    server_queue_id = gr.Textbox(visible=False, elem_id="llm_prompt_studio_server_queue_id")
+                    server_queue_id = gr.Textbox(visible="hidden", elem_id="llm_prompt_studio_server_queue_id")
                     server_queue_generation_settings = gr.Textbox(value="{}", visible=False, elem_id="llm_prompt_studio_server_queue_generation_settings")
                     server_queue_status = gr.HTML("", elem_id="llm_prompt_studio_server_queue_status", elem_classes=["lps-status"])
                     server_queue_log = gr.HTML("", elem_id="llm_prompt_studio_server_queue_log", elem_classes=["lps-auto-loop-log"])
@@ -6297,10 +6291,7 @@ def on_ui_tabs():
                                 value=ranbooru_link["natural_base_model"],
                             )
                     ranbooru_status = gr.Markdown(elem_classes=["lps-status"])
-                    png_batch_payload = gr.Textbox(
-                        value=_png_batch_json({"schema_version": PNG_BATCH_SCHEMA, "producer": {"name": "LLM Prompt Studio"}, "records": []}),
-                        visible=False, elem_id="llm_prompt_studio_png_batch_payload",
-                    )
+                    png_batch_payload = gr.Textbox(visible="hidden", elem_id="llm_prompt_studio_png_batch_payload")
                     png_batch_status = gr.HTML("", elem_id="llm_prompt_studio_png_batch_status", elem_classes=["lps-status"])
 
                 with gr.Row(elem_classes=["lps-filter-bar"]):
@@ -6321,7 +6312,7 @@ def on_ui_tabs():
                     headers=["序号", "ID", "格式", "模型", "提示词"],
                     datatype=["number", "number", "str", "str", "str"],
                     column_widths=[80, 100, 150, 170, 700],
-                    interactive=False, wrap=False, height=360, elem_id="llm_prompt_studio_cache_table", elem_classes=["lps-table", "lps-table-card"],
+                    interactive=False, wrap=False, max_height=360, elem_id="llm_prompt_studio_cache_table", elem_classes=["lps-table", "lps-table-card"],
                 )
                 with gr.Accordion("当前记录", open=True, elem_classes=["lps-editor-panel"]):
                     with gr.Row():
@@ -6336,7 +6327,10 @@ def on_ui_tabs():
                 with gr.Accordion("批量管理", open=False, elem_classes=["lps-editor-panel"]):
                     with gr.Row():
                         edit_find = gr.Textbox(label="查找 Prompt", placeholder="留空匹配全部记录")
-                        edit_operation = gr.Dropdown(label="修改方式", choices=list(CACHE_EDIT_OPERATIONS), value="查找替换")
+                        edit_operation = gr.Dropdown(
+                            label="缓存修改方式", choices=CACHE_EDIT_CHOICES, value="replace",
+                            elem_id="llm_prompt_studio_cache_edit_operation",
+                        )
                     with gr.Row():
                         edit_value = gr.Textbox(label="写入内容", placeholder="追加时请包含空格或逗号分隔符")
                     with gr.Row():
@@ -6368,7 +6362,7 @@ def on_ui_tabs():
                     value=_processed_result_rows(initial_processed_records),
                     headers=["序号", "结果 ID", "格式", "模型", "处理结果"],
                     datatype=["number", "number", "str", "str", "str"],
-                    type="array", interactive=False, wrap=False, height=360,
+                    type="array", interactive=False, wrap=False, max_height=360,
                     column_widths=[80, 100, 150, 170, 700],
                     elem_id="llm_prompt_studio_processed_result_table", elem_classes=["lps-table", "lps-table-card"],
                 )
@@ -6392,14 +6386,13 @@ def on_ui_tabs():
                             value="edit", elem_id="llm_prompt_studio_processed_result_manage_action",
                         )
                         processed_result_manage_operation = gr.Dropdown(
-                            label="修改方式", choices=[("查找替换", "replace"), ("追加", "append"), ("前置", "prepend"), ("覆盖", "set")],
+                            label="结果修改方式", choices=CACHE_EDIT_CHOICES,
                             value="replace", elem_id="llm_prompt_studio_processed_result_manage_operation",
                         )
                     with gr.Row(elem_classes=["lps-form-row"]):
                         processed_result_manage_find = gr.Textbox(label="查找 Prompt", elem_id="llm_prompt_studio_processed_result_manage_find")
                         processed_result_manage_value = gr.Textbox(label="写入内容", elem_id="llm_prompt_studio_processed_result_manage_value")
                         processed_result_manage_apply = gr.Button("执行", variant="primary", elem_id="llm_prompt_studio_processed_result_manage_apply")
-                processed_result_append_payload = gr.State("")
 
             with gr.Tab("设置", elem_id="llm_prompt_studio_connection_tab", elem_classes=["lps-settings-tab"]) as connection_tab:
                 gr.Markdown("### 生成模型", elem_classes=["lps-heading"])
@@ -6414,6 +6407,7 @@ def on_ui_tabs():
                     )
                     discover_models = gr.Button("获取模型", elem_id="llm_prompt_studio_discover_models", scale=1)
                 api_key = gr.Textbox(label="API Key", placeholder="留空使用已保存的密钥", type="password", info="修改后移开焦点或按回车，自动保存配置和密钥。")
+                api_key.do_not_save_to_config = True
                 weights_path = gr.State(llm_settings["weights_path"])
                 model_version = gr.State(llm_settings["model_version"])
                 with gr.Group(elem_classes=["lps-model-advanced", "lps-settings-section"]):
@@ -6453,6 +6447,7 @@ def on_ui_tabs():
                         label="备用 API Key", placeholder="留空使用该服务已保存的密钥", type="password",
                         elem_id="llm_prompt_studio_fallback_api_key",
                     )
+                    fallback_api_key.do_not_save_to_config = True
                     with gr.Row():
                         fallback_test = gr.Button("测试备用连接", elem_id="llm_prompt_studio_fallback_test")
                         fallback_clear_credentials = gr.Button("清除备用 API Key", elem_id="llm_prompt_studio_fallback_clear")
@@ -6469,6 +6464,7 @@ def on_ui_tabs():
                         )
                         transform_discover_models = gr.Button("获取模型", scale=1)
                     transform_api_key = gr.Textbox(label="API Key", placeholder="留空使用已保存的密钥", type="password", info="修改后移开焦点或按回车，自动保存配置和密钥。")
+                    transform_api_key.do_not_save_to_config = True
                     with gr.Row(elem_classes=["lps-model-settings-row"]):
                         transform_temperature = gr.Number(label="温度", value=1.0, minimum=0, maximum=2, step=0.05)
                         transform_temperature.do_not_save_to_config = True
@@ -6921,16 +6917,11 @@ def on_ui_tabs():
         connection_tab.select(_load_transform_settings, outputs=transform_settings_outputs)
         cache_filter_inputs = [cache_query, cache_output_filter, cache_model_filter]
         png_collector_pull.click(
-            fn=None,
-            outputs=png_batch_status,
-            js="() => window.llmPromptStudioPngBatch.loadCollectorCache()",
-            queue=False,
-        )
-        png_batch_payload.input(
             _import_plugin_prompts,
             inputs=png_batch_payload,
             outputs=[png_batch_status, table, selected_records],
-        ).then(
+            js="() => [window.llmPromptStudioPngBatch.loadCollectorCache()]",
+        ).success(
             _cache_page_update, inputs=cache_filter_inputs,
             outputs=[table, selected_records, cache_status, cache_page],
         )
@@ -7023,7 +7014,6 @@ def on_ui_tabs():
         record_outputs = [record_id, record_prompt, record_output_mode, record_base_model, cache_status]
         table.select(
             _select_cache_row_from_view,
-            inputs=[cache_page, *cache_filter_inputs],
             outputs=[selected_records, *record_outputs],
         )
         selected_records.input(_load_selected_record, inputs=selected_records, outputs=record_outputs)
@@ -7095,7 +7085,7 @@ def on_ui_tabs():
         )
         processed_result_selection.input(_processed_result_preview, inputs=processed_result_selection,
             outputs=processed_result_prompt)
-        processed_result_table.select(_select_processed_result, inputs=processed_result_table,
+        processed_result_table.select(_select_processed_result,
             outputs=[processed_result_selection, processed_result_prompt])
         processed_result_manage_action.change(
             lambda action: [gr.update(visible=str(action or "edit") == "edit") for _ in range(3)],
@@ -7112,41 +7102,18 @@ def on_ui_tabs():
             outputs=[processed_result_table, processed_result_selection, processed_result_status,
                      processed_result_page, processed_result_prompt],
         )
-        processed_result_append_event = processed_result_append.click(
-            _processed_result_append,
-            inputs=[processed_result_selection, processed_result_query, processed_result_scope],
-            outputs=[processed_result_append_payload, processed_result_status],
-        )
-        processed_result_append_event.then(
-            fn=None,
-            inputs=processed_result_append_payload,
-            outputs=processed_result_status,
-            js="""(payload) => {
-                const text = String(payload || '').trim();
-                if (!text) return '没有可追加的处理结果。';
-                const root = typeof gradioApp === 'function' ? gradioApp() : document;
-                const host = root.querySelector('#txt2img_prompt');
-                const field = host?.querySelector('textarea, input');
-                if (!field) return '未找到 txt2img 正面 Prompt 输入框。';
-                const current = String(field.value || '').trim();
-                const next = current ? `${current}\\n${text}` : text;
-                const setter = Object.getOwnPropertyDescriptor(
-                    field instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype,
-                    'value',
-                )?.set;
-                if (setter) setter.call(field, next); else field.value = next;
-                field.dispatchEvent(new Event('input', {bubbles: true}));
-                field.dispatchEvent(new Event('change', {bubbles: true}));
-                return `已追加 ${text.split(/\\r?\\n/).filter(Boolean).length} 条处理结果。`;
-            }""",
-            queue=False,
-        )
+        if (target := _PROMPT_TARGETS.get("txt2img")) is not None:
+            processed_result_append.click(
+                _processed_result_append,
+                inputs=[processed_result_selection, processed_result_query, processed_result_scope, target],
+                outputs=[target, processed_result_status],
+            )
         processed_queue_refresh.click(_inline_cache_queue_status, inputs=processed_result_queue_ids, outputs=processed_result_status)
         processed_queue_cancel.click(_inline_cache_cancel_queues, inputs=processed_result_queue_ids, outputs=processed_result_status, queue=False)
         processed_result_enqueue.click(
             _processed_result_enqueue,
             inputs=[processed_result_selection, processed_result_query, processed_result_queue_ids, processed_result_generation_settings, processed_result_scope],
             outputs=[processed_result_queue_ids, processed_result_status],
-            js="(selected, query, queueIds, settings, scope) => [selected, query, queueIds, window.llmPromptStudioAutoLoop.readTxt2imgSettings() || settings, scope]",
+            js="(selected, query, queueIds, settings, scope) => [selected, query, queueIds, window.llmPromptStudioAutoLoop?.readTxt2imgSettings?.() || settings, scope]",
         )
     return [(ui, "LLM 提示词工作室", "llm_prompt_studio")]

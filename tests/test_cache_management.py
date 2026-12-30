@@ -73,6 +73,61 @@ class ProcessedResultTests(unittest.TestCase):
         self.assertEqual(len(self.db.list_prompts(limit=None)), 3)
 
 
+class CacheEditOperationTests(unittest.TestCase):
+    def test_both_edit_controls_submit_backend_values(self):
+        try:
+            import gradio as gr
+        except ImportError:
+            self.skipTest("Run with the Forge Python environment for real Gradio validation")
+        from fastapi.testclient import TestClient
+        from gradio.routes import App
+
+        source = ROOT / "scripts/prompt_studio_ui.py"
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        names = {"CACHE_EDIT_CHOICES", "edit_operation", "processed_result_manage_operation"}
+        definitions = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and getattr(node.targets[0], "id", None) in names
+        ]
+        self.assertEqual(len(definitions), len(names))
+        definitions.sort(key=lambda node: node.lineno)
+        ns = {"gr": gr}
+        with gr.Blocks(analytics_enabled=False) as demo:
+            exec(compile(ast.Module(body=definitions, type_ignores=[]), str(source), "exec"), ns)  # noqa: S102
+            for name in names - {"CACHE_EDIT_CHOICES"}:
+                gr.Button().click(lambda value: value, ns[name], gr.Textbox(), api_name=name, queue=False)
+
+        with TestClient(App.create_app(demo)) as client:
+            for name in names - {"CACHE_EDIT_CHOICES"}:
+                with self.subTest(name=name):
+                    control = ns[name]
+                    self.assertEqual(control.value, "replace")
+                    self.assertEqual([value for _, value in control.choices], ["replace", "append", "prepend", "set"])
+                    for _, value in control.choices:
+                        response = client.post(f"/gradio_api/run/{name}", json={"data": [value]})
+                        self.assertEqual(response.status_code, 200)
+                        self.assertEqual(response.json()["data"], [value])
+
+    def test_cache_edit_accepts_backend_operation_values(self):
+        for operation, find, value, expected in (
+            ("replace", "cat", "fox", "one fox"),
+            ("append", "", ", blue", "one cat, blue"),
+            ("prepend", "", "blue, ", "blue, one cat"),
+            ("set", "", "one fox", "one fox"),
+        ):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as folder:
+                db = StudioDB(Path(folder) / "cache.db")
+                ident = db.save_prompt("one cat")
+                api = ui_functions(
+                    "_apply_cache_edit", DB=db, gr=GR,
+                    _cache_records=lambda *args, db=db: db.list_prompts(),
+                    _filtered_cache_updates=lambda *args: ({}, []),
+                )
+                status, *_ = api._apply_cache_edit(operation, find, value, "", "全部", "全部")
+                self.assertIn("已批量修改 1 条", status)
+                self.assertEqual(db.get_prompt(ident)["prompt"], expected)
+
+
 class CacheProcessApiTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -622,13 +677,13 @@ class UIEventContractTests(unittest.TestCase):
         database.save_prompts_batch.assert_called_once()
 
     def test_png_import_event_has_one_cache_refresh_after_import(self):
-        event = self.event("png_batch_payload", "input")
+        event = self.event("png_collector_pull")
         chained = next(node for node in ast.walk(self.tree) if isinstance(node, ast.Call)
-                       and isinstance(node.func, ast.Attribute) and node.func.attr == "then"
+                       and isinstance(node.func, ast.Attribute) and node.func.attr == "success"
                        and isinstance(node.func.value, ast.Call)
                        and isinstance(node.func.value.func, ast.Attribute)
                        and isinstance(node.func.value.func.value, ast.Name)
-                       and node.func.value.func.value.id == "png_batch_payload")
+                       and node.func.value.func.value.id == "png_collector_pull")
         self.assertEqual(event.args[0].id, "_import_plugin_prompts")
         self.assertEqual(next(kw.value.id for kw in event.keywords if kw.arg == "inputs"), "png_batch_payload")
         self.assertEqual(chained.args[0].id, "_cache_page_update")
@@ -639,11 +694,10 @@ class UIEventContractTests(unittest.TestCase):
         api = ui_functions("_load_selected_record", "_selected_values", "_apply_cache_edit",
                            DB=Mock(), gr=GR, _load_record=lambda ident: tuple(range(5)),
                            _cache_records=lambda *args: [{"id": 1, "prompt": "one cat"}],
-                           _filtered_cache_updates=lambda *args: ({}, []),
-                           CACHE_EDIT_OPERATIONS={"追加": "append", "查找替换": "replace"})
+                           _filtered_cache_updates=lambda *args: ({}, []))
         self.assertEqual(len(api._load_selected_record([])), 5)
         self.assertEqual(len(api._load_selected_record(["7"])), 5)
-        self.assertEqual(len(api._apply_cache_edit("追加", "", ", x", "", "全部", "全部")), 3)
+        self.assertEqual(len(api._apply_cache_edit("append", "", ", x", "", "全部", "全部")), 3)
         for owner, expected in (("delete_selected", 3), ("edit_apply", 3), ("delete_positions", 3)):
             event = self.event(owner)
             self.assertEqual(len(next(kw.value for kw in event.keywords if kw.arg == "outputs").elts), expected)

@@ -1,33 +1,10 @@
 (function () {
     "use strict";
 
+    let pendingBatch = "";
+
     function root() {
         return typeof gradioApp === "function" ? gradioApp() : document;
-    }
-
-    function escapeHtml(value) {
-        return String(value ?? "")
-            .replace(/&/g, "&amp;")
-            .replace(/</g, "&lt;")
-            .replace(/>/g, "&gt;")
-            .replace(/\"/g, "&quot;")
-            .replace(/'/g, "&#39;");
-    }
-
-    function status(kind, headline, detail) {
-        const safeKind = ["success", "warning", "error"].includes(kind) ? kind : "warning";
-        return `<div class="lps-status lps-status--${safeKind}" role="status" aria-live="polite"><strong>${escapeHtml(headline)}</strong>${detail ? `<span>${escapeHtml(detail)}</span>` : ""}</div>`;
-    }
-
-    function setValue(input, value) {
-        const prototype = input instanceof HTMLTextAreaElement
-            ? HTMLTextAreaElement.prototype
-            : HTMLInputElement.prototype;
-        const setter = Object.getOwnPropertyDescriptor(prototype, "value")?.set;
-        if (setter) setter.call(input, value);
-        else input.value = value;
-        input.dispatchEvent(new Event("input", { bubbles: true }));
-        input.dispatchEvent(new Event("change", { bubbles: true }));
     }
 
     function componentInput(id) {
@@ -49,39 +26,76 @@
         }
     }
 
-    function openWorkspace() {
-        const scope = root();
-        function activate(container, panelId, label) {
-            const buttons = Array.from(container?.querySelectorAll('button') || []);
-            const button = buttons.find(item => (item.getAttribute('aria-controls') || '').split(/\s+/).includes(panelId))
-                || buttons.find(item => item.textContent.trim() === label);
-            button?.click();
-        }
-        activate(scope.querySelector('#tabs'), 'tab_llm_prompt_studio', 'LLM 提示词工作室');
-        activate(scope.querySelector('#llm_prompt_studio_main_tabs'), 'llm_prompt_studio_library_tab', '缓存');
-        window.requestAnimationFrame(() => {
-            const header = scope.querySelector('#llm_prompt_studio_png_batch_tab .label-wrap');
-            if (header?.getAttribute('aria-expanded') === 'false') header.click();
-            scope.querySelector('#llm_prompt_studio_png_batch_tab')?.scrollIntoView({ behavior: 'auto', block: 'start' });
+    function waitForMount(selector, container = root()) {
+        const existing = container.querySelector(selector);
+        if (existing) return existing;
+        return new Promise(resolve => {
+            const finish = element => {
+                observer.disconnect();
+                window.clearTimeout(timeout);
+                resolve(element);
+            };
+            const observer = new MutationObserver(() => {
+                const element = container.querySelector(selector);
+                if (element) finish(element);
+            });
+            const timeout = window.setTimeout(() => finish(null), 3000);
+            observer.observe(container, { childList: true, subtree: true });
         });
     }
 
-    function loadCollectorCache() {
-        const target = componentInput("llm_prompt_studio_png_batch_payload");
-        if (!target) {
-            return status("error", "无法导入 Prompt", "未找到工作室导入入口");
-        }
-        const batch = componentValue("ppc_prompt_batch_cache");
-        const records = Array.isArray(batch?.records) ? batch.records : [];
-        if (!records.length) {
-            return status("warning", "PNG Collector 暂无缓存", "请在 PNG Prompt Collector 读取 PNG 或载入 JSON 批次");
-        }
-        setValue(target, JSON.stringify(batch));
-        openWorkspace();
-        return status("warning", `正在导入 ${records.length} 条 Prompt`, "");
+    function afterRender() {
+        return new Promise(resolve => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve)));
     }
 
-    const receiveCollectorBatch = loadCollectorCache;
+    async function openWorkspace() {
+        const scope = root();
+        function activate(container, panelId, label) {
+            const buttons = Array.from(container?.querySelectorAll('button[role="tab"]') || []);
+            const button = buttons.find(item => (item.getAttribute('aria-controls') || '').split(/\s+/).includes(panelId))
+                || buttons.find(item => item.textContent.trim() === label);
+            if (button && button.getAttribute("aria-selected") !== "true") button.click();
+        }
+        activate(scope.querySelector('#tabs'), 'tab_llm_prompt_studio', 'LLM 提示词工作室');
+        const tabs = await waitForMount('#llm_prompt_studio_main_tabs');
+        if (!tabs) return null;
+        activate(tabs, 'llm_prompt_studio_library_tab', '缓存');
+        const panel = await waitForMount('#llm_prompt_studio_png_batch_tab');
+        if (!panel) return null;
+        const header = await waitForMount(":scope > button.label-wrap", panel);
+        if (!header) return null;
+        // The accordion content is lazy-mounted on the first expansion.
+        await afterRender();
+        const content = panel.querySelector(':scope > [data-testid="accordion-content"]');
+        if (!content || window.getComputedStyle(content).display === "none") {
+            header.click();
+        }
+        const control = await waitForMount("#llm_prompt_studio_png_collector_pull", panel);
+        await afterRender();
+        if (!control?.getClientRects().length) return null;
+        panel.scrollIntoView({ behavior: "auto", block: "start" });
+        return panel;
+    }
+
+    function loadCollectorCache() {
+        if (pendingBatch) {
+            const payload = pendingBatch;
+            pendingBatch = "";
+            return payload;
+        }
+        const batch = componentValue("ppc_prompt_batch_cache");
+        return Array.isArray(batch?.records) && batch.records.length ? JSON.stringify(batch) : "";
+    }
+
+    async function receiveCollectorBatch(batch) {
+        const panel = await openWorkspace();
+        if (!panel) return false;
+        const button = panel.querySelector("button#llm_prompt_studio_png_collector_pull");
+        if (!button || button.disabled) return false;
+        pendingBatch = JSON.stringify(batch);
+        button.click();
+        return true;
+    }
 
     window.llmPromptStudioPngBatch = {
         loadCollectorCache,

@@ -596,9 +596,9 @@ def load_ranbooru_cache(
             clauses.append("0 >= ?")
             params.append(minimum)
         if rating_mode == "sfw":
-            clauses.append("LOWER(COALESCE(rating, '')) IN ('g', 'general', 'safe', 's')")
+            clauses.append("LOWER(TRIM(COALESCE(rating, ''))) IN ('g', 'general', 'safe', 's', 'sensitive')")
         elif rating_mode == "nsfw":
-            clauses.append("LOWER(COALESCE(rating, '')) IN ('q', 'questionable', 'e', 'explicit', 'nsfw')")
+            clauses.append("LOWER(TRIM(COALESCE(rating, ''))) IN ('q', 'questionable', 'e', 'explicit', 'nsfw')")
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         total_sources = int(connection.execute(f"SELECT COUNT(*) FROM tags{where}", params).fetchone()[0])
         effective_limit = requested_limit or MAX_RANBOORU_SOURCE_RECORDS

@@ -134,6 +134,13 @@
         return host?.matches("button") ? host : host?.querySelector("button");
     }
 
+    function htmlContent(id) {
+        const host = find(id);
+        const container = host?.querySelector?.(".html-container");
+        // Gradio keeps its loading tracker and HTML renderer in the outer block.
+        return container ? container.querySelector('[id^="html-"]') : host;
+    }
+
     function input(id) {
         return find(id)?.querySelector("textarea, input, select");
     }
@@ -156,48 +163,44 @@
     }
 
     function readTxt2imgSettings() {
-        const raw = (id, fallback = "") => componentValue(`txt2img_${id}`, fallback);
+        // Gradio 6 lazily mounts panels and accordions. Use the configured
+        // initial value until a control is present to supply its current value.
+        const initial = new Map((window.gradio_config?.components || [])
+            .map(({ props }) => [props?.elem_id, props?.value]));
+        const exact = (id, fallback = "") => componentValue(id, initial.get(id) ?? fallback);
+        const raw = (id, fallback = "") => exact(`txt2img_${id}`, fallback);
+        const prompt = id => input(id)?.value ?? initial.get(id) ?? "";
         const number = (id, fallback) => {
-            const value = Number(raw(id, fallback));
+            const text = raw(id, fallback);
+            const value = text === "" ? NaN : Number(text);
             return Number.isFinite(value) ? value : fallback;
         };
-        const checked = (id, fallback = false) => {
-            const host = find(`txt2img_${id}`);
-            const element = host?.querySelector('input[type="checkbox"]');
-            return element ? Boolean(element.checked) : fallback;
-        };
-        const styles = id => {
-            const host = find(`txt2img_${id}`);
+        const selections = id => {
+            const host = find(id);
             return host ? Array.from(host.querySelectorAll(".token"), token =>
                 String(token.querySelector("span")?.textContent || token.textContent || "").trim()
-            ).filter(Boolean) : [];
+            ).filter(Boolean) : (initial.get(id) ?? []);
         };
-        const exact = (id, fallback = "") => componentValue(id, fallback);
         const hiresEnabled = find("txt2img_hr-checkbox")?.querySelector('input[type="checkbox"]')
             || find("txt2img_hr-visible-checkbox")
             || find("txt2img_hr")?.querySelector('input[type="checkbox"]');
         return JSON.stringify({
-            "negative_prompt": String(componentValue("txt2img_neg_prompt", "") || ""),
+            "negative_prompt": prompt("txt2img_neg_prompt"),
             steps: number("steps", 20), width: number("width", 1024), height: number("height", 1024),
             cfg_scale: number("cfg_scale", 6), distilled_cfg_scale: number("distilled_cfg_scale", 3),
             "sampler_name": raw("sampling", "Euler"), scheduler: raw("scheduler", "Automatic"),
-            styles: styles("styles"), seed: number("seed", -1),
+            styles: selections("txt2img_styles"), seed: number("seed", -1),
             batch_size: number("batch_size", 1), batch_count: number("batch_count", 1),
-            enable_hr: Boolean(hiresEnabled?.checked), hr_scale: number("hr_scale", 2),
+            enable_hr: Boolean(hiresEnabled?.checked ?? initial.get("txt2img_hr-checkbox")), hr_scale: number("hr_scale", 2),
             hr_resize_x: number("hr_resize_x", 0), hr_resize_y: number("hr_resize_y", 0),
             denoising_strength: number("denoising_strength", 0.6),
             hr_second_pass_steps: number("hires_steps", 0), hr_upscaler: raw("hr_upscaler", ""),
             hr_checkpoint_name: exact("hr_checkpoint", "Use same checkpoint"),
-            hr_additional_modules: (() => {
-                const host = find("hr_vae_te");
-                return host ? Array.from(host.querySelectorAll(".token"), token =>
-                    String(token.querySelector("span")?.textContent || token.textContent || "").trim()
-                ).filter(Boolean) : [];
-            })(),
+            hr_additional_modules: selections("hr_vae_te"),
             hr_sampler_name: exact("hr_sampler", "Use same sampler"),
             hr_scheduler: exact("hr_scheduler", "Use same scheduler"),
-            hr_prompt: exact("hires_prompt", ""),
-            hr_negative_prompt: exact("hires_neg_prompt", ""),
+            hr_prompt: prompt("hires_prompt"),
+            hr_negative_prompt: prompt("hires_neg_prompt"),
             hr_cfg: number("hr_cfg", 6), hr_distilled_cfg: number("hr_distilled_cfg", 3),
         });
     }
@@ -343,7 +346,7 @@
 
     function renderInline(slot, kind, headline, detail = "") {
         const normalizedSlot = slot === "img2img" ? "img2img" : "txt2img";
-        const host = find(`llm_prompt_studio_${normalizedSlot}_inline_loop_status`);
+        const host = htmlContent(`llm_prompt_studio_${normalizedSlot}_inline_loop_status`);
         if (!host) return;
         const tone = kind === "success" ? "success" : kind === "error" ? "error" : "warning";
         const run = linkedRuns[normalizedSlot];
@@ -950,7 +953,9 @@
         const cursor = saveCacheCursor(slot, processed, cursorValue);
         cursors[slot] = cursor;
         run.cacheCursor = cursor;
-        showCacheCursor(slot, cursor);
+        if (source === nativeCacheSetting(slot, "source") && !nativeState.manualCursors[source]) {
+            showCacheCursor(slot, cursor);
+        }
         run.activeCacheCursor = null;
         run.activeCacheSource = "";
     }
@@ -1046,13 +1051,21 @@
         const element = input(inlineId(slot, field));
         if (!element) return false;
         if (ui.pendingEdits.has(field)) return false;
-        if (field === "cache_enabled") {
-            if (element.checked !== Boolean(value)) element.click();
-        } else if (host.querySelector('input[type="radio"]')) {
-            const choice = Array.from(host.querySelectorAll('input[type="radio"]'))
-                .find(node => normalizeChoiceValue(node.value) === value);
+        if (field === "cache_enabled" || field === "source") {
+            const choice = field === "cache_enabled" ? element
+                : Array.from(host.querySelectorAll('input[type="radio"]'))
+                    .find(node => normalizeChoiceValue(node.value) === value);
             if (!choice) throw new Error('未找到缓存设置选项：' + value);
-            if (!choice.checked) choice.click();
+            const checked = field === "cache_enabled" ? Boolean(value) : true;
+            if (choice.checked !== checked) {
+                // .click() produces trusted input/change on radio and checkbox inputs.
+                ui.restoringSelection = choice;
+                try {
+                    choice.click();
+                } finally {
+                    ui.restoringSelection = null;
+                }
+            }
         } else if (field === "write_mode" && element.tagName !== "SELECT") {
             if (componentValue(inlineId(slot, field)) === value) return true;
             const before = ui.values[field];
@@ -1189,7 +1202,7 @@
                     scheduleNativeCacheSave(slot);
                 };
                 for (const type of ["input", "change"]) host.addEventListener(type, event => {
-                    if (event.isTrusted !== true) return;
+                    if (event.isTrusted !== true || event.target === ui.restoringSelection) return;
                     if (field === "write_mode" && input(inlineId(slot, field))?.tagName !== "SELECT") return;
                     edit();
                 });
@@ -1242,7 +1255,7 @@
             source,
             destination: "prompt",
             writeMode: componentValue(inlineId(slot, "write_mode"), "append_end"),
-            marker: componentValue(inlineId(slot, "marker"), "{{LLM}}"),
+            marker: nativeCacheSetting(slot, "marker"),
             cacheCursor: componentValue(inlineId(slot, "cache_cursor"), ""),
             request: componentValue(inlineId(slot, "request"), ""),
             variation: componentValue(inlineId(slot, "variation"), ""),
@@ -1309,7 +1322,9 @@
         ui.snapshot.cursors[config.source] = actualAfterId;
         run.cacheCursorSource = cacheCursorKey(config.slot, config.source === "processed_cache");
         run.cacheCursor = actualAfterId;
-        showNativeCacheProgress(config.slot, config.source);
+        if (config.source === nativeCacheSetting(config.slot, "source")) {
+            showNativeCacheProgress(config.slot, config.source);
+        }
         // Keep the claim out of the visible textbox. Prompt input listeners
         // (including other extensions) must not parse and write it back while
         // Gradio is capturing this request. The submit bridge attaches it to
@@ -1576,6 +1591,10 @@
                 if (!nativeCacheEnabled(slot)) return;
                 event.preventDefault();
                 event.stopImmediatePropagation();
+                // Forge's window capture handler has marked this click as
+                // preparing, but it won't reach Gradio. Release that marker so
+                // Forge can accept our replay after the cache is prepared.
+                window.finishPreparingGeneration?.(`${slot}_generate`);
                 void handleNativeGenerate(slot, generate);
             }, true);
         }
@@ -1664,6 +1683,9 @@
 
     function syncCacheCursor(slot, source) {
         const normalizedSlot = slot === "img2img" ? "img2img" : "txt2img";
+        // A deferred Gradio change event can outlive the selection it read.
+        // An undefined result leaves the Number output untouched.
+        if (source !== nativeCacheSetting(normalizedSlot, "source")) return undefined;
         if (source !== "cache" && source !== "processed_cache") return null;
         const ui = nativeCacheUiState(normalizedSlot);
         if (ui.snapshot || ui.attempted) return showNativeCacheProgress(normalizedSlot, source);
@@ -1701,8 +1723,8 @@
     }
 
     function renderServerQueue(snapshot) {
-        const statusHost = find("llm_prompt_studio_server_queue_status");
-        const logHost = find("llm_prompt_studio_server_queue_log");
+        const statusHost = htmlContent("llm_prompt_studio_server_queue_status");
+        const logHost = htmlContent("llm_prompt_studio_server_queue_log");
         const statusHtml = escapeHtml(snapshot?.status || "服务端队列状态未知");
         renderQueueHtml(statusHost, statusHtml);
         if (logHost) {
@@ -1741,7 +1763,7 @@
                 if (!total || finished >= total) break;
             } catch (error) {
                 if (watcher.cancelled) break;
-                const statusHost = find("llm_prompt_studio_server_queue_status");
+                const statusHost = htmlContent("llm_prompt_studio_server_queue_status");
                 if (statusHost) statusHost.innerHTML = escapeHtml(`服务端队列轮询失败：${error?.message || error}`);
                 consecutiveFailures += 1;
                 const permanentFailure = error?.retryable === false
@@ -1757,7 +1779,7 @@
             await wait(delay);
         }
         if (serverQueueWatchers.get(id) === watcher) serverQueueWatchers.delete(id);
-        return String(find("llm_prompt_studio_server_queue_status")?.textContent || "服务端队列已结束");
+        return String(htmlContent("llm_prompt_studio_server_queue_status")?.textContent || "服务端队列已结束");
     }
 
 

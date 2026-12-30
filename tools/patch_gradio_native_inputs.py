@@ -37,14 +37,18 @@ def patch_asset(asset: Path, *, restore: bool = False) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--asset", type=Path, help="Path to Blocks-B7cNA3Pj.js; defaults to this Python environment")
+    parser.add_argument("--asset", type=Path, help="Path to a Gradio Blocks asset; defaults to the installed Gradio asset")
     parser.add_argument("--restore", action="store_true")
     args = parser.parse_args()
     if args.asset:
         asset = args.asset.resolve()
     else:
         import gradio
-        asset = Path(gradio.__file__).parent / "templates/frontend/assets/Blocks-B7cNA3Pj.js"
+
+        assets = sorted((Path(gradio.__file__).parent / "templates/frontend/assets").glob("Blocks*.js"))
+        if len(assets) != 1:
+            parser.exit(1, "Unable to identify a unique Gradio Blocks asset. Pass --asset explicitly.\n")
+        asset = assets[0]
     try:
         result = patch_asset(asset, restore=args.restore)
     except (OSError, ValueError) as error:
